@@ -7,6 +7,9 @@ export default {
     const url = new URL(request.url);
     if (!BACKEND.some((p) => url.pathname.startsWith(p))) return env.ASSETS.fetch(request);
 
+    if (!env.API_ORIGIN) {
+      return Response.json({ detail: "The Ciron server is not connected yet (API_ORIGIN is not set)." }, { status: 503 });
+    }
     const target = new URL(url.pathname + url.search, env.API_ORIGIN);
     const headers = new Headers(request.headers);
     headers.set("X-Forwarded-Proto", "https");
