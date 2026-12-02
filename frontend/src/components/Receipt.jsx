@@ -1,4 +1,25 @@
+import { useEffect, useState } from "react";
+import QRCode from "qrcode";
 import { dateTime, money, num, qty, PAYMENT_LABELS } from "../lib/format";
+
+function EtimsBlock({ etims }) {
+  const [src, setSrc] = useState("");
+  useEffect(() => {
+    if (etims?.qr_url) QRCode.toDataURL(etims.qr_url, { margin: 0, width: 120 }).then(setSrc).catch(() => setSrc(""));
+  }, [etims?.qr_url]);
+  if (!etims) return null;
+  if (etims.status !== "success") {
+    return <div className="border-t border-dashed border-black py-1 text-center">KRA eTIMS: {etims.status === "pending" ? "signing…" : "not signed, will retry"}</div>;
+  }
+  return (
+    <div className="border-t border-dashed border-black py-1 text-center">
+      <div className="font-bold">KRA eTIMS</div>
+      <div>CU Inv. No: {etims.cu_invoice_number}</div>
+      <div className="break-all text-[10px]">Sign: {etims.signature}</div>
+      {src && <img src={src} alt="KRA eTIMS verification QR code" className="mx-auto mt-1 h-[120px] w-[120px]" />}
+    </div>
+  );
+}
 
 /** 80mm thermal receipt / quotation. Wrap in .print-area and call window.print(). */
 export default function Receipt({ sale, business, branch }) {
@@ -15,6 +36,7 @@ export default function Receipt({ sale, business, branch }) {
         {business?.kra_pin && <div>PIN: {business.kra_pin}</div>}
         {business?.receipt_header && <div className="whitespace-pre-line">{business.receipt_header}</div>}
         <div className="my-1 font-bold">{isQuote ? "QUOTATION" : sale.status === "held" ? "ORDER (NOT PAID)" : "SALES RECEIPT"}</div>
+        {sale.offline && <div className="text-[10px]">Recorded offline. Receipt number is issued when the till reconnects.</div>}
       </div>
       <div className="border-y border-dashed border-black py-1">
         <div className="flex justify-between"><span>No:</span><span>{sale.number}</span></div>
@@ -62,6 +84,7 @@ export default function Receipt({ sale, business, branch }) {
         </div>
       )}
       {isQuote && sale.valid_until && <div className="py-1 text-center">Valid until {sale.valid_until}</div>}
+      {!isQuote && <EtimsBlock etims={sale.etims} />}
       <div className="mt-2 whitespace-pre-line border-t border-dashed border-black pt-2 text-center">
         {business?.receipt_footer}
         <div className="mt-1 text-[10px]">Powered by Ciron POS</div>

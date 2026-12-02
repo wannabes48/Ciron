@@ -1,7 +1,8 @@
 from django.db.models import Q
 from rest_framework import mixins, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny
 from rest_framework.throttling import AnonRateThrottle
@@ -37,6 +38,11 @@ class BranchViewSet(TenantViewSet):
     serializer_class = BranchSerializer
     perm_module = "branches"
     permission_map = {"list": "*", "retrieve": "*"}
+
+    def perform_create(self, serializer):
+        from billing.services import check_limit
+        check_limit(self.request.business, "branches")
+        serializer.save(business=self.request.business)
 
     def perform_destroy(self, instance):
         if instance.is_main:
@@ -94,3 +100,40 @@ class ContactMessageView(APIView):
         ip = forwarded.split(",")[0].strip() or request.META.get("REMOTE_ADDR")
         ContactMessage.objects.create(**s.validated_data, ip_address=ip or None)
         return Response({"ok": True}, status=201)
+
+
+class BackupView(APIView):
+    """GET → download the shop's backup ZIP. POST (multipart 'file') → restore a backup into this (empty) shop.
+    Owners only."""
+
+    permission_classes = [HasPermissionCode]
+    parser_classes = [MultiPartParser]
+
+    def _owner(self, request):
+        if request.user.role not in ("owner", "super_admin"):
+            raise PermissionDenied("Only the shop owner can back up or restore data.")
+
+    def get(self, request):
+        from django.http import HttpResponse
+        from django.utils import timezone as tz
+
+        from .backup import export_business
+
+        self._owner(request)
+        content = export_business(request.business)
+        AuditLog.log(request.business, request.user, "backup.exported", None, request, size=len(content))
+        resp = HttpResponse(content, content_type="application/zip")
+        resp["Content-Disposition"] = (f'attachment; filename="ciron_{request.business.subdomain}_'
+                                       f'{tz.localtime():%Y%m%d_%H%M}.zip"')
+        return resp
+
+    def post(self, request):
+        from .backup import restore_business
+
+        self._owner(request)
+        f = request.FILES.get("file")
+        if f is None:
+            raise ValidationError({"file": "Choose a backup file."})
+        counts = restore_business(request.business, f, request.user)
+        AuditLog.log(request.business, request.user, "backup.restored", None, request, tables=len(counts))
+        return Response({"ok": True, "restored": counts})

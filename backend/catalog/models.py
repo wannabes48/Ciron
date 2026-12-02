@@ -154,3 +154,18 @@ class CustomerPrice(TenantModel):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["customer", "product", "unit"], name="uniq_customer_price")]
+
+
+class BranchPrice(TenantModel):
+    """A branch's own base-unit prices for a product (e.g. a town-centre shop that sells higher).
+    Blank fields fall back to the product's prices. Packs with their own fixed price keep it;
+    packs priced as base x factor follow the branch price."""
+
+    branch = models.ForeignKey("core.Branch", on_delete=models.CASCADE, related_name="product_prices")
+    product = models.ForeignKey(Product, on_delete=models.CASCADE, related_name="branch_prices")
+    retail_price = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    wholesale_price = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+    min_price = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["branch", "product"], name="uniq_branch_price")]

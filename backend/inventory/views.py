@@ -13,7 +13,7 @@ from catalog.models import Product
 from core.api import HasPermissionCode, TenantReadOnlyViewSet, TenantViewSet, require
 from core.models import AuditLog, Counter
 
-from .models import StockAdjustment, StockBatch, StockLevel, StockMovement, Stocktake, StocktakeLine, StockTransfer
+from .models import SerialNumber, StockAdjustment, StockBatch, StockLevel, StockMovement, Stocktake, StocktakeLine, StockTransfer
 from .serializers import (StockAdjustmentSerializer, StockBatchSerializer, StockMovementSerializer,
                           StocktakeLineSerializer, StocktakeSerializer, StockTransferSerializer)
 from .services import move_stock
@@ -30,6 +30,38 @@ class StockMovementViewSet(TenantReadOnlyViewSet):
     filterset_fields = {"product": ["exact"], "branch": ["exact"], "kind": ["exact", "in"], "user": ["exact"],
                         "created_at": ["gte", "lte", "date"]}
     search_fields = ["reference", "product__name", "note"]
+
+
+class SerialNumberViewSet(TenantReadOnlyViewSet):
+    """Serial look-up for warranty and theft checks: where is this unit, who bought it and when."""
+
+    queryset = SerialNumber.objects.select_related("product", "branch", "sale_item__sale__customer").order_by("-id")
+    perm_module = "stock"
+    filterset_fields = {"product": ["exact"], "branch": ["exact"], "status": ["exact"]}
+    search_fields = ["serial", "product__name"]
+    permission_map = {"list": "*", "retrieve": "*"}
+
+    def get_serializer_class(self):
+        from rest_framework import serializers
+
+        class S(serializers.ModelSerializer):
+            product_name = serializers.CharField(source="product.name", read_only=True)
+            branch_name = serializers.CharField(source="branch.name", read_only=True)
+            sale_number = serializers.CharField(source="sale_item.sale.number", read_only=True, default=None)
+            sale_id = serializers.IntegerField(source="sale_item.sale_id", read_only=True, default=None)
+            sold_at = serializers.DateTimeField(source="sale_item.sale.completed_at", read_only=True, default=None)
+            customer_name = serializers.CharField(source="sale_item.sale.customer.name", read_only=True, default=None)
+
+            class Meta:
+                model = SerialNumber
+                fields = ["id", "serial", "product", "product_name", "branch", "branch_name", "status", "sale_id",
+                          "sale_number", "sold_at", "customer_name"]
+        return S
+
+    def list(self, request, *args, **kwargs):
+        if not (request.user.has_code("stock.view") or request.user.has_code("pos.sell")):
+            require(request, "stock.view")
+        return super().list(request, *args, **kwargs)
 
 
 class StockBatchViewSet(TenantReadOnlyViewSet):
@@ -111,6 +143,8 @@ class StockTransferViewSet(mixins.CreateModelMixin, mixins.ListModelMixin, mixin
             "from_branch", "to_branch").prefetch_related("items__product")
 
     def perform_create(self, serializer):
+        from billing.services import require_feature
+        require_feature(self.request, "transfers")
         serializer.save(business=self.request.business, created_by=self.request.user,
                         number=Counter.next(self.request.business, "TR"))
 

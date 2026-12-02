@@ -19,6 +19,7 @@ class PurchaseOrder(TenantModel):
         ("ordered", "Submitted to supplier"),
         ("partial", "Partially received"),
         ("received", "Received"),
+        ("closed", "Closed short"),
         ("cancelled", "Cancelled"),
     ]
 
@@ -37,6 +38,7 @@ class PurchaseOrder(TenantModel):
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
     created_at = models.DateTimeField(default=timezone.now)
     submitted_at = models.DateTimeField(null=True, blank=True)
+    closed_reason = models.CharField(max_length=255, blank=True)
 
     class Meta:
         ordering = ["-created_at"]
@@ -74,8 +76,10 @@ class GoodsReceipt(TenantModel):
     number = models.CharField(max_length=20)
     order = models.ForeignKey(PurchaseOrder, on_delete=models.CASCADE, related_name="receipts")
     supplier_invoice_number = models.CharField(max_length=60, blank=True)
+    supplier_invoice_date = models.DateField(null=True, blank=True)
     additional_costs = models.DecimalField(**MONEY, default=ZERO)
     total = models.DecimalField(**MONEY, default=ZERO)
+    note = models.CharField(max_length=255, blank=True)
     received_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -84,5 +88,6 @@ class GoodsReceiptItem(TenantModel):
     receipt = models.ForeignKey(GoodsReceipt, on_delete=models.CASCADE, related_name="items")
     order_item = models.ForeignKey(PurchaseOrderItem, on_delete=models.PROTECT)
     quantity = models.DecimalField(**QTY)
+    unit_cost = models.DecimalField(**MONEY, default=ZERO, help_text="Invoice cost per ordered unit for this delivery")
     batch_number = models.CharField(max_length=60, blank=True)
     expiry_date = models.DateField(null=True, blank=True)

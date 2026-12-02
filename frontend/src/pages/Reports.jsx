@@ -1,6 +1,8 @@
 import { useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { Download, Printer } from "lucide-react";
 import { Button, Card, Input, PageHeader, Select, Table, Tabs, useApi } from "../components/ui";
+import BranchComparison from "../components/BranchComparison";
 import { download } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { date, daysAgo, money, num, PAYMENT_LABELS, qty, today } from "../lib/format";
@@ -12,7 +14,8 @@ const GROUPS = [
 ];
 
 export default function Reports() {
-  const [tab, setTab] = useState("sales");
+  const [search] = useSearchParams();
+  const [tab, setTab] = useState(search.get("tab") || "sales");
   const [range, setRange] = useState({ from: daysAgo(29), to: today() });
   const [branch, setBranch] = useState("all");
   const { branches } = useAuth();
@@ -24,11 +27,13 @@ export default function Reports() {
           <Input type="date" value={range.from} onChange={(e) => setRange({ ...range, from: e.target.value })} className="w-40" />
           <span className="text-slate-400">to</span>
           <Input type="date" value={range.to} onChange={(e) => setRange({ ...range, to: e.target.value })} className="w-40" />
-          {branches.length > 1 && <Select value={branch} onChange={(e) => setBranch(e.target.value)} className="w-40" options={[{ value: "all", label: "All branches" }, ...branches.map((b) => ({ value: b.id, label: b.name }))]} />}
+          {branches.length > 1 && tab !== "branches" && <Select value={branch} onChange={(e) => setBranch(e.target.value)} className="w-40" options={[{ value: "all", label: "All branches" }, ...branches.map((b) => ({ value: b.id, label: b.name }))]} />}
           <Button variant="secondary" onClick={() => window.print()}><Printer className="h-4 w-4" />Print</Button>
         </>} />
-      <Tabs value={tab} onChange={setTab} tabs={[{ value: "sales", label: "Sales" }, { value: "pl", label: "Profit & loss" }, { value: "inventory", label: "Inventory" }, { value: "cashiers", label: "Cashier cash-up" }]} />
+      <Tabs value={tab} onChange={setTab} tabs={[{ value: "sales", label: "Sales" }, { value: "pl", label: "Profit & loss" }, { value: "inventory", label: "Inventory" }, { value: "cashiers", label: "Cashier cash-up" },
+        ...(branches.length > 1 ? [{ value: "branches", label: "Branches" }] : [])]} />
       <div className="print-area a4">
+        {tab === "branches" && <BranchComparison params={common} />}
         {tab === "sales" && <SalesReport params={common} />}
         {tab === "pl" && <ProfitLoss params={common} />}
         {tab === "inventory" && <InventoryReport params={common} />}
@@ -86,7 +91,7 @@ function ProfitLoss({ params }) {
       <Row label="Revenue excl. VAT" value={data.revenue_ex_tax} />
       <Row label="Cost of goods sold" value={data.cost_of_goods} neg />
       <Row label="Gross profit" value={data.gross_profit} strong />
-      <div className="pt-3 text-xs font-semibold uppercase text-slate-500">Operating expenses</div>
+      <div className="pt-4 text-sm font-semibold text-slate-600">Operating expenses</div>
       {data.expenses_by_category.map((e) => <Row key={e.category} label={e.category} value={e.total} indent neg />)}
       <Row label="Total expenses" value={data.expenses} neg />
       <Row label="Net profit" value={data.net_profit} strong />

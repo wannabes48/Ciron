@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
-  ArrowLeft, Banknote, CreditCard, Keyboard, Minus, PauseCircle, Percent, Play, Plus, Printer, ScanBarcode, Search,
+  ArrowLeft, Banknote, Camera, CloudOff, RefreshCw, CreditCard, Keyboard, Minus, PauseCircle, Percent, Play, Plus, Printer, ScanBarcode, Search,
   Smartphone, Trash2, User, UserX, Wallet,
 } from "lucide-react";
+import CameraScanner from "../components/CameraScanner";
+import MpesaPay from "../components/MpesaPay";
 import Receipt from "../components/Receipt";
 import { Alert, Badge, Button, Field, Input, Modal, cx, toast } from "../components/ui";
-import { api, listAll } from "../lib/api";
+import { api, isNetworkError, listAll } from "../lib/api";
+import { getCatalog, listQueue, newClientId, queueSale, refreshCatalog, searchCatalog, syncQueue } from "../lib/offline";
+import { priceCart } from "../lib/offlinePricing";
 import { useAuth } from "../lib/auth";
 import { money, num, qty, PAYMENT_LABELS } from "../lib/format";
 
@@ -35,6 +39,43 @@ export default function POS() {
 
   const focusSearch = () => setTimeout(() => searchRef.current?.focus(), 0);
 
+  // ---- offline support -----------------------------------------------------
+  const [offline, setOffline] = useState(() => typeof navigator !== "undefined" && !navigator.onLine);
+  const [catalog, setCatalog] = useState(null);
+  const [queue, setQueue] = useState([]);
+  const clientIdRef = useRef(null);
+  const loadQueue = useCallback(() => listQueue().then(setQueue), []);
+  useEffect(() => {
+    getCatalog().then((c) => c && setCatalog(c));
+    const refresh = () => navigator.onLine && refreshCatalog().then(setCatalog).catch(() => {});
+    refresh();
+    loadQueue();
+    const t = setInterval(refresh, 15 * 60 * 1000);
+    const on = () => { setOffline(false); refresh(); syncQueue().then(loadQueue); };
+    const off = () => setOffline(true);
+    window.addEventListener("online", on);
+    window.addEventListener("offline", off);
+    window.addEventListener("ciron:queue", loadQueue);
+    return () => {
+      clearInterval(t);
+      window.removeEventListener("online", on);
+      window.removeEventListener("offline", off);
+      window.removeEventListener("ciron:queue", loadQueue);
+    };
+  }, [loadQueue]);
+  // Live events: tell the cashier when an M-Pesa payment lands on the paybill or till.
+  useEffect(() => {
+    const onLive = (e) => {
+      const d = e.detail || {};
+      if (d.type === "mpesa" && d.status === "success" && d.code && d.payer) {
+        toast(`M-Pesa received: KSh ${Number(d.amount).toLocaleString("en-KE")} from ${d.payer} (${d.code})`);
+      }
+      if (d.type === "connected") setOffline(false);
+    };
+    window.addEventListener("ciron:live", onLive);
+    return () => window.removeEventListener("ciron:live", onLive);
+  }, []);
+
   useEffect(() => {
     api("/shifts/current/").then(setShift).catch(() => setShift(null));
     focusSearch();
@@ -60,10 +101,12 @@ export default function POS() {
 
   // Tapping a tile: add it, mark the tile with the "just added" dot, keep the scanner input ready.
   const [flash, setFlash] = useState(null);
+  const [serialFor, setSerialFor] = useState(null); // product id whose serials are being entered
   const [gridKey, setGridKey] = useState(0);
   const flashTimer = useRef(null);
   const pick = (product, unit = null) => {
     addToCart(product, { unit });
+    if (product.track_serials) setSerialFor(product.id);
     setFlash(product.id);
     clearTimeout(flashTimer.current);
     flashTimer.current = setTimeout(() => setFlash(null), 1200);
@@ -103,20 +146,34 @@ export default function POS() {
       return;
     }
     const t = setTimeout(() => {
-      api("/products/pos_search/", { params: { q } }).then((r) => setResults(r.results || [])).catch(() => {});
+      if (offline && catalog) { setResults(searchCatalog(catalog, q).results); return; }
+      api("/products/pos_search/", { params: { q } }).then((r) => setResults(r.results || [])).catch((err) => {
+        if (isNetworkError(err) && catalog) { setOffline(true); setResults(searchCatalog(catalog, q).results); }
+      });
     }, 200);
     return () => clearTimeout(t);
-  }, [query]);
+  }, [query, offline, catalog]);
 
   const submitSearch = async (e) => {
     e.preventDefault();
+    await lookup(query);
+  };
+
+  const lookup = async (text) => {
     // "12*6161234567890" = add 12 of the scanned item
-    const m = query.match(/^(\d+(?:\.\d+)?)\*(.+)$/);
+    const m = text.match(/^(\d+(?:\.\d+)?)\*(.+)$/);
     const multiplier = m ? Number(m[1]) : 1;
-    const q = (m ? m[2] : query).trim();
+    const q = (m ? m[2] : text).trim();
     if (!q) return;
     try {
-      const r = await api("/products/pos_search/", { params: { q } });
+      let r;
+      try {
+        r = offline && catalog ? searchCatalog(catalog, q) : await api("/products/pos_search/", { params: { q } });
+      } catch (err) {
+        if (!isNetworkError(err) || !catalog) throw err;
+        setOffline(true);
+        r = searchCatalog(catalog, q);
+      }
       const list = r.results || [];
       if (r.exact && list.length >= 1) {
         const p = list[0];
@@ -139,7 +196,7 @@ export default function POS() {
 
   // ---- server-side pricing preview ---------------------------------------
   const cartPayload = useMemo(
-    () => cart.map((l) => ({ product: l.product.id, unit: l.unit, quantity: l.quantity, discount: l.discount || 0 })),
+    () => cart.map((l) => ({ product: l.product.id, unit: l.unit, quantity: l.quantity, discount: l.discount || 0, serials: l.serials || [] })),
     [cart],
   );
 
@@ -149,7 +206,13 @@ export default function POS() {
       setPreviewError("");
       return;
     }
+    const local = () => {
+      const custRow = customer && catalog?.customers.find((c) => c.id === customer.id);
+      setPreview(priceCart({ cart, catalog, customer: custRow || customer, saleType, saleDiscount }));
+      setPreviewError("");
+    };
     const t = setTimeout(() => {
+      if (offline && catalog) { local(); return; }
       api("/sales/price_preview/", {
         method: "POST",
         body: { items: cartPayload, customer: customer?.id || null, sale_type: saleType, sale_discount: saleDiscount || 0 },
@@ -158,12 +221,16 @@ export default function POS() {
           setPreview(p);
           setPreviewError("");
         })
-        .catch((err) => setPreviewError(err.message));
+        .catch((err) => {
+          if (isNetworkError(err) && catalog) { setOffline(true); local(); } else setPreviewError(err.message);
+        });
     }, 150);
     return () => clearTimeout(t);
-  }, [cartPayload, customer, saleType, saleDiscount, cart.length]);
+  }, [cartPayload, customer, saleType, saleDiscount, cart.length, offline, catalog]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const totals = preview?.totals;
+  const missingSerials = cart.some((l) => l.product.track_serials
+    && (l.serials || []).length !== Math.round(Number(l.quantity) * Number((l.product.units || []).find((u) => u.id === l.unit)?.factor || 1)));
   const effectiveType = saleType || preview?.sale_type || "retail";
 
   // ---- hold / resume -----------------------------------------------------
@@ -209,7 +276,7 @@ export default function POS() {
         F6: () => hold("hold"),
         F7: () => setModal("held"),
         F8: () => can("sales.discount") && setModal("discount"),
-        F9: () => cart.length && !previewError && setModal("pay"),
+        F9: () => cart.length && !previewError && !missingSerials && setModal("pay"),
         F1: () => setModal("help"),
       };
       if (map[e.key]) {
@@ -235,6 +302,8 @@ export default function POS() {
   });
 
   const onPaid = (sale) => {
+    clientIdRef.current = null;
+    if (sale.offline) loadQueue();
     setLastSale(sale);
     setModal("receipt");
     resetSale();
@@ -247,7 +316,7 @@ export default function POS() {
       <header className="flex h-14 shrink-0 items-center gap-3 bg-slate-900 px-4 text-white">
         <Link to="/" className="rounded p-1.5 hover:bg-slate-800" title="Back"><ArrowLeft className="h-5 w-5" /></Link>
         <div className="font-semibold">{business?.name}</div>
-        <span className="text-sm text-slate-400">{branch?.name}</span>
+        <span className="text-sm text-slate-300">{branch?.name}</span>
         <div className="flex-1" />
         <button onClick={() => setModal("shift")} className={cx("rounded-md px-2.5 py-1 text-xs", shift ? "bg-emerald-600" : "bg-amber-600")}>
           {shift ? "Shift open" : "No shift"}
@@ -256,22 +325,43 @@ export default function POS() {
         <button onClick={() => setModal("help")} className="rounded p-1.5 hover:bg-slate-800" title="Shortcuts (F1)"><Keyboard className="h-5 w-5" /></button>
       </header>
 
+      {(offline || queue.length > 0) && (
+        <div role="status" className={cx("flex flex-wrap items-center gap-3 px-4 py-2 text-sm", offline ? "bg-amber-100 text-amber-900" : "bg-sky-50 text-sky-900")}>
+          <CloudOff className="h-4 w-4" />
+          {offline
+            ? <span><b>Offline.</b> Keep selling: sales are saved on this till and sent when the internet is back.{!catalog && " The product list has not been downloaded to this till yet."}</span>
+            : <span>{queue.filter((q) => q.status === "waiting").length} offline sale(s) waiting to be sent.</span>}
+          {queue.some((q) => q.status === "rejected") && (
+            <span className="font-medium text-rose-700">{queue.filter((q) => q.status === "rejected").length} refused by the server: {queue.find((q) => q.status === "rejected").error}</span>
+          )}
+          {!offline && queue.length > 0 && (
+            <button onClick={() => syncQueue().then(loadQueue)} className="ml-auto inline-flex items-center gap-1 rounded-md bg-white px-2.5 py-1 font-medium shadow-sm">
+              <RefreshCw className="h-3.5 w-3.5" />Send now
+            </button>
+          )}
+        </div>
+      )}
       <div className="flex min-h-0 flex-1 flex-col gap-3 p-3 lg:flex-row">
         {/* LEFT: search + products */}
         <section className="flex min-h-0 flex-1 flex-col rounded-xl bg-white shadow-sm">
-          <form onSubmit={submitSearch} className="border-b border-slate-100 p-3">
-            <div className="relative">
+          <form onSubmit={submitSearch} className="flex gap-2 border-b border-slate-100 p-3">
+            <div className="relative flex-1">
               <ScanBarcode className="absolute left-3 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-400" />
               <input
                 ref={searchRef}
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Scan barcode or search by name / SKU   (F2)   ·   tip: 12*barcode adds 12"
-                className="w-full rounded-xl border-2 border-slate-200 py-3.5 pl-11 pr-4 text-lg outline-none focus:border-brand-500"
+                className="w-full rounded-xl border-2 border-slate-300 py-3.5 pl-11 pr-4 text-lg outline-none placeholder:text-slate-400 focus:border-brand-600 focus:ring-2 focus:ring-brand-500/30"
                 autoComplete="off"
               />
             </div>
+            <button type="button" onClick={() => setModal("camera")} title="Scan with camera"
+              className="grid w-14 shrink-0 place-items-center rounded-xl border-2 border-slate-300 text-slate-700 hover:border-brand-600 hover:text-brand-700">
+              <Camera className="h-6 w-6" /><span className="sr-only">Scan with camera</span>
+            </button>
           </form>
+          <CameraScanner open={modal === "camera"} continuous onClose={() => { setModal(null); focusSearch(); }} onDetected={(code) => lookup(code)} />
           {query.trim().length >= 2 && results.length > 0 ? (
             <div className="min-h-0 flex-1 overflow-y-auto p-3">
               <div className="mb-2 flex items-center justify-between text-xs text-slate-500">
@@ -286,7 +376,7 @@ export default function POS() {
               </div>
             </div>
           ) : (
-            <ProductGrid reloadKey={gridKey} saleType={effectiveType} flash={flash} onAdd={pick} />
+            <ProductGrid reloadKey={gridKey} saleType={effectiveType} flash={flash} onAdd={pick} offline={offline} catalog={catalog} />
           )}
         </section>
 
@@ -311,7 +401,7 @@ export default function POS() {
             <div className="flex overflow-hidden rounded-lg border border-slate-200 text-xs font-medium">
               {["retail", "wholesale"].map((t) => (
                 <button key={t} onClick={() => setSaleType(saleType === t ? null : t)}
-                  className={cx("px-2.5 py-2 capitalize", effectiveType === t ? (t === "wholesale" ? "bg-sky-600 text-white" : "bg-slate-800 text-white") : "hover:bg-slate-50")}>
+                  className={cx("min-h-11 px-3 capitalize", effectiveType === t ? "bg-brand-600 text-white" : "text-slate-700 hover:bg-slate-50")}>
                   {t}
                 </button>
               ))}
@@ -334,7 +424,7 @@ export default function POS() {
                   const rule = pl && RULE_BADGE[pl.rule];
                   return (
                     <li key={l.key} onClick={() => setSelected(idx)}
-                      className={cx("cursor-pointer px-3 py-2.5", idx === selected && "bg-brand-50/70")}>
+                      className={cx("cursor-pointer border-l-0 px-3 py-3", idx === selected && "bg-brand-50")}>
                       <div className="flex items-start gap-2">
                         <div className="min-w-0 flex-1">
                           <div className="truncate text-sm font-medium">{l.product.name}</div>
@@ -346,23 +436,33 @@ export default function POS() {
                               {units.map((u) => <option key={u.id ?? "base"} value={u.id ?? ""}>{u.name}</option>)}
                             </select>
                             {rule && <Badge color={rule[0]}>{rule[1]}</Badge>}
+                            {l.product.track_serials && (() => {
+                              const need = Math.round(Number(l.quantity) * Number((l.product.units || []).find((u) => u.id === l.unit)?.factor || 1));
+                              const have = (l.serials || []).length;
+                              return (
+                                <button onClick={(e) => { e.stopPropagation(); setSerialFor(l.product.id); }}
+                                  className={cx("rounded px-1.5 py-0.5 font-medium", have === need ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800")}>
+                                  Serials {have}/{need}
+                                </button>
+                              );
+                            })()}
                             {pl && Number(pl.discount) > 0 && <span className="text-rose-600">−{num(pl.discount)}</span>}
                           </div>
                         </div>
                         <div className="tabular text-right text-sm font-semibold">{pl ? num(pl.line_total) : "…"}</div>
                       </div>
                       <div className="mt-2 flex items-center gap-2">
-                        <button onClick={(e) => { e.stopPropagation(); changeQty(idx, -1); }} className="grid h-9 w-9 place-items-center rounded-lg border border-slate-200 hover:bg-slate-100"><Minus className="h-4 w-4" /></button>
+                        <button onClick={(e) => { e.stopPropagation(); changeQty(idx, -1); }} className="grid h-13 w-13 place-items-center rounded-lg border border-slate-300 hover:bg-slate-100" aria-label="One less"><Minus className="h-5 w-5" /></button>
                         <input value={l.quantity} onClick={(e) => e.stopPropagation()}
                           onChange={(e) => updateLine(idx, { quantity: e.target.value })}
                           onBlur={(e) => { const v = Number(e.target.value); if (!v || v <= 0) removeLine(idx); else updateLine(idx, { quantity: v }); }}
-                          className="tabular h-9 w-20 rounded-lg border border-slate-200 text-center text-sm" inputMode="decimal" />
-                        <button onClick={(e) => { e.stopPropagation(); changeQty(idx, 1); }} className="grid h-9 w-9 place-items-center rounded-lg border border-slate-200 hover:bg-slate-100"><Plus className="h-4 w-4" /></button>
+                          className="tabular h-13 w-20 rounded-lg border border-slate-300 text-center text-base font-medium focus:border-brand-600 focus:outline-none focus:ring-2 focus:ring-brand-500/30" inputMode="decimal" aria-label="Quantity" />
+                        <button onClick={(e) => { e.stopPropagation(); changeQty(idx, 1); }} className="grid h-13 w-13 place-items-center rounded-lg border border-slate-300 hover:bg-slate-100" aria-label="One more"><Plus className="h-5 w-5" /></button>
                         {can("sales.discount") && (
                           <button onClick={(e) => { e.stopPropagation(); const d = window.prompt(`Discount amount for ${l.product.name} (KSh)`, l.discount || ""); if (d !== null) updateLine(idx, { discount: Number(d) || 0 }); }}
-                            className="ml-1 grid h-9 w-9 place-items-center rounded-lg border border-slate-200 text-slate-500 hover:bg-slate-100" title="Line discount"><Percent className="h-4 w-4" /></button>
+                            className="ml-1 grid h-11 w-11 place-items-center rounded-lg border border-slate-300 text-slate-600 hover:bg-slate-100" title="Line discount" aria-label="Line discount"><Percent className="h-4 w-4" /></button>
                         )}
-                        <button onClick={(e) => { e.stopPropagation(); removeLine(idx); }} className="ml-auto grid h-9 w-9 place-items-center rounded-lg text-rose-500 hover:bg-rose-50" title="Remove (Del)"><Trash2 className="h-4 w-4" /></button>
+                        <button onClick={(e) => { e.stopPropagation(); removeLine(idx); }} className="ml-auto grid h-11 w-11 place-items-center rounded-lg text-rose-600 hover:bg-rose-50" title="Remove (Del)" aria-label="Remove line"><Trash2 className="h-5 w-5" /></button>
                       </div>
                     </li>
                   );
@@ -385,20 +485,60 @@ export default function POS() {
               <Button variant="secondary" onClick={() => hold("quotation")} disabled={!cart.length} title="Save as quotation">Quote</Button>
               <Button variant="ghost" onClick={() => cart.length && window.confirm("Clear this sale?") && resetSale()} disabled={!cart.length}>Clear</Button>
             </div>
-            <Button size="xl" className="mt-2 w-full" disabled={!cart.length || !!previewError || !totals} onClick={() => setModal("pay")}>
+            {missingSerials && <p className="mt-2 text-center text-xs text-amber-800">Enter a serial number for every serial-tracked unit before payment.</p>}
+            <Button size="xl" className="mt-2 w-full" disabled={!cart.length || !!previewError || !totals || missingSerials} onClick={() => setModal("pay")}>
               Pay {totals ? money(totals.total) : ""} <span className="text-sm opacity-70">F9</span>
             </Button>
           </div>
         </section>
       </div>
 
+      {serialFor && (() => {
+        const idx = cart.findIndex((l) => l.product.id === serialFor);
+        const l = cart[idx];
+        if (!l) return null;
+        const need = Math.round(Number(l.quantity) * Number((l.product.units || []).find((u) => u.id === l.unit)?.factor || 1));
+        return <SerialsModal product={l.product} need={need} value={l.serials || []} onClose={() => { setSerialFor(null); focusSearch(); }}
+          onChange={(serials) => updateLine(idx, { serials })} />;
+      })()}
       <PaymentModal open={modal === "pay"} onClose={() => { setModal(null); focusSearch(); }} total={totals?.total}
         customer={customer} business={business} canCredit={can("sales.credit")}
-        submit={(payments, extra) => api("/sales/checkout/", {
-          method: "POST",
-          body: { action: "complete", sale: resumedSale?.id, items: cartPayload, customer: customer?.id || null,
-            sale_type: saleType, sale_discount: saleDiscount || 0, payments, ...extra },
-        })}
+        submit={async (payments, extra) => {
+          // One id per sale attempt: if the connection drops after the server saved the sale, re-sending is harmless.
+          clientIdRef.current = clientIdRef.current || newClientId();
+          const body = { action: "complete", sale: resumedSale?.id, items: cartPayload, customer: customer?.id || null,
+            sale_type: saleType, sale_discount: saleDiscount || 0, payments, ...extra };
+          const saveOffline = async () => {
+            const total = Number(preview?.totals?.total || 0);
+            const paid = payments.reduce((a, p) => a + Number(p.amount), 0);
+            if (paid + 0.001 < total) throw new Error("Credit sales need a connection. Take the full amount, or wait until the till is back online.");
+            if (payments.some((p) => p.method === "mpesa" && !p.reference)) throw new Error("Enter the M-Pesa code from the customer's SMS.");
+            const created = new Date().toISOString();
+            const id = clientIdRef.current;
+            await queueSale({ client_id: id, created_at: created, payload: { ...body, sale: undefined }, total });
+            const change = Math.max(0, paid - total);
+            return {
+              id: null, offline: true, number: "OFFLINE-" + id.slice(0, 6).toUpperCase(), status: "completed", sale_type: preview?.sale_type,
+              created_at: created, completed_at: created, cashier_name: user?.full_name || user?.username, customer_name: customer?.name,
+              items: cart.map((l, i) => ({
+                id: i, product_name: l.product.name, quantity: l.quantity, unit_price: preview?.lines?.[i]?.unit_price,
+                unit_name: (l.product.units || []).find((u) => u.id === l.unit)?.name || l.product.unit_abbr,
+                discount: preview?.lines?.[i]?.discount || 0,
+              })),
+              subtotal: preview?.totals?.subtotal, discount_total: preview?.totals?.discount_total, tax_total: preview?.totals?.tax_total, total,
+              payments: payments.map((p, i) => ({ id: i, kind: "sale", method: p.method, reference: p.reference, amount: p.amount })),
+              change_given: change, balance: 0,
+            };
+          };
+          if (offline) return saveOffline();
+          try {
+            return await api("/sales/checkout/", { method: "POST", body: { ...body, client_id: clientIdRef.current } });
+          } catch (err) {
+            if (!isNetworkError(err)) throw err;
+            setOffline(true);
+            return saveOffline();
+          }
+        }}
         onDone={onPaid} />
       <CustomerPicker open={modal === "customer"} onClose={() => { setModal(null); focusSearch(); }}
         onPick={(c) => { setCustomer(c); setModal(null); focusSearch(); }} />
@@ -423,7 +563,7 @@ export default function POS() {
 const CATEGORY_PREF = "ciron.pos.category";
 
 /** Browsable product grid, shown whenever the search box is not showing matches. */
-function ProductGrid({ reloadKey, saleType, flash, onAdd }) {
+function ProductGrid({ reloadKey, saleType, flash, onAdd, offline, catalog }) {
   const [category, setCategory] = useState(() => {
     try { return localStorage.getItem(CATEGORY_PREF) || "top"; } catch { return "top"; }
   });
@@ -437,6 +577,19 @@ function ProductGrid({ reloadKey, saleType, flash, onAdd }) {
   const load = useCallback(async (cat, pg) => {
     setLoading(true);
     setError("");
+    if (offline && catalog) {
+      const inCat = (p) => (["top", "all", ""].includes(cat) ? true : cat === "uncategorised" ? !p.category : String(p.category) === String(cat));
+      const list = catalog.products.filter(inCat);
+      setCats({
+        list: catalog.categories.map((c) => ({ ...c, count: catalog.products.filter((p) => p.category === c.id).length })).filter((c) => c.count),
+        uncategorised: catalog.products.filter((p) => !p.category).length,
+      });
+      setRows(list.slice(0, pg * 48));
+      setHasMore(list.length > pg * 48);
+      setPage(pg);
+      setLoading(false);
+      return;
+    }
     try {
       const r = await api("/products/pos_catalog/", { params: { category: cat === "all" ? "" : cat, page: pg } });
       if (r.categories) setCats({ list: r.categories, uncategorised: r.uncategorised });
@@ -450,7 +603,7 @@ function ProductGrid({ reloadKey, saleType, flash, onAdd }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [offline, catalog]);
 
   useEffect(() => { load(category, 1); }, [category, reloadKey, load]);
 
@@ -472,9 +625,9 @@ function ProductGrid({ reloadKey, saleType, flash, onAdd }) {
         {chips.map((c) => (
           <button key={c.id} role="tab" aria-selected={category === c.id} onClick={() => choose(c.id)}
             className={cx("h-11 shrink-0 whitespace-nowrap rounded-[10px] border px-4 text-sm font-medium",
-              category === c.id ? "border-brand-600 bg-brand-600 text-white" : "border-slate-200 bg-white text-slate-700 hover:border-slate-400")}>
+              category === c.id ? "border-brand-600 bg-brand-50 text-brand-700" : "border-slate-300 bg-white text-slate-700 hover:border-slate-500")}>
             {c.label}
-            {c.count !== undefined && <span className={cx("ml-1.5 text-xs", category === c.id ? "text-white/80" : "text-slate-400")}>{c.count}</span>}
+            {c.count !== undefined && <span className={cx("ml-1.5 text-xs", category === c.id ? "text-brand-700" : "text-slate-500")}>{c.count}</span>}
           </button>
         ))}
       </div>
@@ -530,7 +683,7 @@ function ProductTile({ product: p, saleType, justAdded, onAdd }) {
       <button onClick={() => onAdd(null)} className="flex flex-1 flex-col p-3 text-left" title={`Add 1 ${p.unit_abbr || ""} of ${p.name}`}>
         {p.image && <img src={p.image} alt="" className="mb-2 h-16 w-full rounded-lg object-contain" loading="lazy" />}
         <div className={cx("line-clamp-2 min-h-[2.5rem] text-sm font-medium", out && "text-slate-500")}>{p.name}</div>
-        <div className="mt-1 text-base font-semibold tabular-nums text-brand-700">{money(price)}</div>
+        <div className="mt-1 text-base font-semibold tabular-nums text-slate-900">{money(price)}</div>
         <div className="text-xs text-slate-500">
           {wholesale ? `Retail ${money(p.retail_price)}` : p.wholesale_price ? `Wholesale ${money(p.wholesale_price)}` : " "}
         </div>
@@ -625,11 +778,14 @@ function PaymentModal({ open, onClose, total, customer, business, canCredit, sub
                     {cashQuick.map((v) => <button key={v} onClick={() => setLine(i, { amount: v.toFixed(2) })} className="rounded-md bg-slate-100 px-2.5 py-1 text-xs hover:bg-slate-200">{num(v)}</button>)}
                   </div>
                 )}
-                {l.method !== "cash" && (
-                  <div className="mt-2 grid grid-cols-2 gap-2 pl-7">
-                    <Input placeholder={l.method === "mpesa" ? "M-Pesa code e.g. SKD1XYZ9" : "Reference"} value={l.reference}
+                {l.method === "mpesa" && (
+                  <MpesaPay line={l} onChange={(patch) => setLine(i, patch)} stkEnabled={business?.mpesa_stk}
+                    defaultPhone={customer?.phone} reference={business?.name?.slice(0, 12)} />
+                )}
+                {l.method !== "cash" && l.method !== "mpesa" && (
+                  <div className="mt-2 pl-7">
+                    <Input placeholder="Reference (card slip, cheque or transfer no.)" value={l.reference}
                       onChange={(e) => setLine(i, { reference: e.target.value.toUpperCase() })} />
-                    {l.method === "mpesa" && <Input placeholder="Phone (optional)" value={l.phone} onChange={(e) => setLine(i, { phone: e.target.value })} />}
                   </div>
                 )}
               </div>
@@ -791,9 +947,21 @@ function ShiftModal({ open, shift, onClose, onChange }) {
   );
 }
 
-export function ReceiptModal({ open, sale, onClose }) {
+export function ReceiptModal({ open, sale: initial, onClose }) {
   const { business, branch } = useAuth();
   const printRef = useRef(null);
+  const [sale, setSale] = useState(initial);
+  useEffect(() => setSale(initial), [initial]);
+  // Ask KRA to sign straight away so the printed receipt carries the eTIMS QR code.
+  useEffect(() => {
+    if (!open || !initial?.etims || initial.etims.status === "success") return;
+    let alive = true;
+    api(`/etims/invoices/${initial.etims.id}/send/`, { method: "POST" })
+      .then(() => api(`/sales/${initial.id}/`))
+      .then((s) => alive && setSale(s))
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [open, initial]);
   useEffect(() => {
     if (!open) return;
     const onKey = (e) => { if (e.key === "Enter" || e.key === "p") { e.preventDefault(); window.print(); } };
@@ -813,6 +981,46 @@ export function ReceiptModal({ open, sale, onClose }) {
       <div ref={printRef} className="print-area rounded border border-slate-200 p-2">
         <Receipt sale={sale} business={business} branch={branch} />
       </div>
+    </Modal>
+  );
+}
+
+/** Enter or scan one serial/IMEI per unit for a serial-tracked cart line. */
+function SerialsModal({ product, need, value, onChange, onClose }) {
+  const [text, setText] = useState("");
+  const [error, setError] = useState("");
+  const inputRef = useRef(null);
+  useEffect(() => { setTimeout(() => inputRef.current?.focus(), 50); }, []);
+  const add = async (raw) => {
+    const s = raw.trim().toUpperCase();
+    setText("");
+    if (!s) return;
+    if (value.includes(s)) { setError(`${s} is already on this sale.`); return; }
+    if (value.length >= need) { setError(`Only ${need} unit(s) on this line. Increase the quantity first.`); return; }
+    try {
+      const r = await api("/stock/serials/", { params: { search: s, product: product.id } });
+      const hit = (r.results || []).find((x) => x.serial === s);
+      if (hit && hit.status === "sold") { setError(`${s} was already sold on ${hit.sale_number}.`); return; }
+    } catch { /* look-up is a convenience; the server checks again at payment */ }
+    setError("");
+    onChange([...value, s]);
+  };
+  return (
+    <Modal open onClose={onClose} title={`Serial numbers · ${product.name}`} size="sm"
+      footer={<Button onClick={onClose}>{value.length === need ? "Done" : `Close (${value.length} of ${need})`}</Button>}>
+      <form onSubmit={(e) => { e.preventDefault(); add(text); }} className="flex gap-2">
+        <Input ref={inputRef} value={text} onChange={(e) => setText(e.target.value)} placeholder="Scan or type serial / IMEI" className="font-mono" />
+        <Button type="submit" variant="secondary">Add</Button>
+      </form>
+      {error && <p className="mt-2 text-sm text-rose-600">{error}</p>}
+      <p className="mt-3 text-xs text-slate-500">{value.length} of {need} entered. One serial per unit sold.</p>
+      <ul className="mt-2 space-y-1">
+        {value.map((s) => (
+          <li key={s} className="flex items-center justify-between rounded-md bg-slate-50 px-3 py-1.5 font-mono text-sm">
+            {s}<button onClick={() => onChange(value.filter((x) => x !== s))} className="p-1 text-rose-500" aria-label={`Remove ${s}`}><Trash2 className="h-4 w-4" /></button>
+          </li>
+        ))}
+      </ul>
     </Modal>
   );
 }

@@ -118,3 +118,6 @@ export async function listAll(path, params) {
   const data = await api(path, { params: { page_size: 1000, ...params } });
   return Array.isArray(data) ? data : data.results;
 }
+
+/** True when the request never reached the server (no internet, server down) rather than being refused. */
+export const isNetworkError = (err) => err instanceof TypeError || err?.name === "TypeError";

@@ -28,7 +28,7 @@ class SaleViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gen
         qs = (Sale.objects.filter(business=self.request.business)
               .select_related("customer", "cashier", "branch").annotate(item_count=Count("items")))
         if self.action == "retrieve" or self.action == "receipt":
-            qs = qs.prefetch_related("items", "payments__received_by")
+            qs = qs.prefetch_related("items__serialnumber_set", "payments__received_by", "etims_records")
         # Cashiers only see their own sales unless they can view reports.
         if not self.request.user.has_code("reports.view") and self.action in ("list",):
             qs = qs.filter(cashier=self.request.user)
@@ -41,6 +41,11 @@ class SaleViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gen
     def checkout(self, request):
         s = CheckoutSerializer(data=request.data, context={"request": request})
         s.is_valid(raise_exception=True)
+        cid = s.validated_data.get("client_id")
+        if cid:
+            done = Sale.objects.filter(business=request.business, client_id=cid).first()
+            if done is not None:  # the till re-sent a sale we already have (offline sync retry)
+                return Response(SaleDetailSerializer(done).data, status=200)
         sale = services.checkout(business=request.business, branch=request.branch, user=request.user,
                                  data=s.validated_data, request=request)
         return Response(SaleDetailSerializer(Sale.objects.get(pk=sale.pk)).data, status=201)
@@ -54,7 +59,8 @@ class SaleViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, viewsets.Gen
         customer = d.get("customer")
         sale_type = d.get("sale_type") or ("wholesale" if customer and customer.category != "retail" else "retail")
         lines, totals = services.price_lines(business=request.business, user=request.user, customer=customer,
-                                             sale_type=sale_type, items=d["items"], sale_discount=d.get("sale_discount"))
+                                             sale_type=sale_type, items=d["items"], sale_discount=d.get("sale_discount"),
+                                             branch=request.branch)
         return Response({
             "sale_type": sale_type,
             "totals": totals,

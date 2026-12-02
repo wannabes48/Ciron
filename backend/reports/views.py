@@ -1,5 +1,4 @@
 """Dashboard and analytics. All figures are scoped to the business, optionally to one branch."""
-import csv
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 
@@ -7,17 +6,20 @@ from django.db.models import Count, DecimalField, ExpressionWrapper, F, Q, Sum
 from django.db.models.functions import Coalesce, TruncDate, TruncMonth, TruncWeek, TruncYear
 from django.http import HttpResponse
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from accounts.models import User
 from catalog.models import Product
+from core.models import Branch
 from core.api import HasPermissionCode
+from documents.exports import export_response
 from crm.models import Customer, Supplier
 from expenses.models import Expense
-from inventory.models import StockBatch, StockLevel, StockMovement
+from inventory.models import StockBatch, StockLevel, StockMovement, StockTransfer
 from purchasing.models import GoodsReceipt
-from sales.models import Payment, Sale, SaleItem
+from sales.models import Payment, Sale, SaleItem, SaleReturn
 
 MONEY = DecimalField(max_digits=18, decimal_places=4)
 ZERO = Decimal("0")
@@ -49,20 +51,43 @@ def parse_range(request, default_days=30):
     return start, end, day_start(start), day_start(end + timedelta(days=1))
 
 
-def branch_filter(request):
-    """?branch=<id> limits to one branch; ?branch=all (default for owners) consolidates."""
-    value = request.query_params.get("branch")
-    if value and value != "all":
-        return int(value)
-    if value == "all" or request.user.role in ("owner", "manager", "accountant", "super_admin"):
+UNRESTRICTED_ROLES = ("owner", "manager", "super_admin")
+CONSOLIDATED_ROLES = ("owner", "manager", "accountant", "super_admin")
+
+
+def allowed_branch_ids(request):
+    """Branch ids this user may report on; None = every branch. Users with assigned branches
+    (other than owners/managers) only see those branches."""
+    user = request.user
+    if user.role in UNRESTRICTED_ROLES:
         return None
-    return request.branch.pk if request.branch else None
+    ids = set(user.branches.filter(business=request.business).values_list("pk", flat=True))
+    return ids or None
+
+
+def branch_filter(request):
+    """Branch ids to report on, or None for the whole business.
+    ?branch=<id> limits to one branch; ?branch=all (default for owners/managers/accountants) consolidates
+    every branch the user may see; others default to their current branch."""
+    value = request.query_params.get("branch")
+    allowed = allowed_branch_ids(request)
+    if value and value != "all":
+        try:
+            branch_id = int(value)
+        except ValueError:
+            raise ValidationError({"branch": "Unknown branch."})
+        if allowed is not None and branch_id not in allowed:
+            raise PermissionDenied("You are not assigned to this branch.")
+        return [branch_id]
+    if value == "all" or request.user.role in CONSOLIDATED_ROLES:
+        return None if allowed is None else sorted(allowed)
+    return [request.branch.pk] if request.branch else None
 
 
 def scoped(qs, request, branch_field="branch"):
     qs = qs.filter(business=request.business)
     b = branch_filter(request)
-    return qs.filter(**{f"{branch_field}_id": b}) if b else qs
+    return qs.filter(**{f"{branch_field}_id__in": b}) if b is not None else qs
 
 
 def sales_between(request, start_dt, end_dt):
@@ -187,15 +212,6 @@ GROUPS = {
 }
 
 
-def csv_response(filename, header, rows):
-    response = HttpResponse(content_type="text/csv")
-    response["Content-Disposition"] = f'attachment; filename="{filename}"'
-    w = csv.writer(response)
-    w.writerow(header)
-    w.writerows(rows)
-    return response
-
-
 class SalesReportView(APIView):
     """GET /reports/sales?group=day|week|month|year|product|category|brand|cashier|sale_type|branch|customer|payment_method
     &from=YYYY-MM-DD&to=YYYY-MM-DD&branch=<id|all>&export=csv"""
@@ -210,9 +226,10 @@ class SalesReportView(APIView):
             rows = (scoped(Payment.objects, request).filter(created_at__gte=sdt, created_at__lt=edt, status="confirmed")
                     .values("method").annotate(total=Sum("amount"), count=Count("id")).order_by("-total"))
             data = [{"key": r["method"], "total": _d(r["total"]), "count": r["count"]} for r in rows]
-            if request.query_params.get("export") == "csv":
-                return csv_response("sales_by_payment_method.csv", ["method", "total", "count"],
-                                    [[r["key"], r["total"], r["count"]] for r in data])
+            if request.query_params.get("export"):
+                return export_response(request.query_params["export"], f"sales_by_payment_method_{start}_{end}",
+                                       ["Method", "Total", "Payments"], [[r["key"], r["total"], r["count"]] for r in data],
+                                       title="Sales by payment method", business=request.business)
             return Response({"from": start, "to": end, "group": group, "rows": data})
         if group not in GROUPS:
             raise ValidationError(f"Unknown group '{group}'.")
@@ -232,9 +249,12 @@ class SalesReportView(APIView):
         totals = {k: _d(sum((d[k] for d in data), ZERO)) for k in ("sales", "tax", "discount", "cost", "gross_profit")}
         returns = scoped(Sale.objects, request).filter(returns__created_at__gte=sdt, returns__created_at__lt=edt) \
             .aggregate(t=Sum("returns__refund_amount"))["t"]
-        if request.query_params.get("export") == "csv":
+        if request.query_params.get("export"):
             cols = ["key", "quantity", "sales", "tax", "discount", "cost", "gross_profit", "transactions"]
-            return csv_response(f"sales_by_{group}_{start}_{end}.csv", cols, [[d[c] for c in cols] for d in data])
+            header = [group.replace("_", " ").capitalize(), "Quantity", "Sales", "VAT", "Discounts", "Cost", "Gross profit", "Sales count"]
+            return export_response(request.query_params["export"], f"sales_by_{group}_{start}_{end}", header,
+                                   [[str(d["key"]) if group not in ("day", "week", "month", "year") else d["key"]] + [d[c] for c in cols[1:]] for d in data],
+                                   title=f"Sales by {group.replace('_', ' ')}, {start} to {end}", business=request.business)
         return Response({"from": start, "to": end, "group": group, "rows": data, "totals": totals,
                          "returns": _d(returns)})
 
@@ -267,13 +287,13 @@ class InventoryReportView(APIView):
         if kind == "valuation":
             rows = (scoped(StockLevel.objects, request).filter(product__track_stock=True)
                     .values("product", "product__name", "product__sku", "product__category__name", "product__unit__abbreviation")
-                    .annotate(quantity=Sum("quantity"),
+                    .annotate(qty=Sum("quantity"),
                               cost_value=Sum(F("quantity") * F("product__cost_price"), output_field=MONEY),
                               retail_value=Sum(F("quantity") * F("product__retail_price"), output_field=MONEY))
                     .order_by("-cost_value"))
             data = [{"product": r["product"], "name": r["product__name"], "sku": r["product__sku"],
                      "category": r["product__category__name"], "unit": r["product__unit__abbreviation"],
-                     "quantity": r["quantity"], "cost_value": _d(r["cost_value"]), "retail_value": _d(r["retail_value"])}
+                     "quantity": r["qty"], "cost_value": _d(r["cost_value"]), "retail_value": _d(r["retail_value"])}
                     for r in rows]
         elif kind == "fast_slow":
             sold = dict(scoped(StockMovement.objects, request).filter(kind="sale", created_at__gte=sdt, created_at__lt=edt)
@@ -297,9 +317,11 @@ class InventoryReportView(APIView):
                     for m in qs.select_related("product", "branch", "user")[:2000]]
         else:
             raise ValidationError("Unknown report type.")
-        if request.query_params.get("export") == "csv" and data:
-            cols = list(data[0].keys())
-            return csv_response(f"inventory_{kind}.csv", cols, [[r[c] for c in cols] for r in data])
+        if request.query_params.get("export") and data:
+            cols = [c for c in data[0].keys() if c not in ("product",)]
+            return export_response(request.query_params["export"], f"inventory_{kind}", [c.replace("_", " ").capitalize() for c in cols],
+                                   [[r[c] for c in cols] for r in data], title=f"Inventory: {kind.replace('_', ' ')}",
+                                   business=request.business)
         return Response({"type": kind, "from": start, "to": end, "rows": data})
 
 
@@ -322,3 +344,111 @@ class CashierReconciliationView(APIView):
             u["methods"][r["method"]] = {"total": _d(r["total"]), "count": r["count"]}
             u["total"] += r["total"]
         return Response({"from": start, "to": end, "cashiers": list(out.values())})
+
+
+def _pct(part, whole):
+    return round(float(part) / float(whole) * 100, 1) if whole else None
+
+
+class BranchComparisonView(APIView):
+    """GET /reports/branches/?from=&to=[&export=csv|xlsx|pdf]
+    Side-by-side performance of every branch the user may see, plus consolidated totals.
+    growth compares sales with the same number of days just before 'from'."""
+
+    permission_classes = [HasPermissionCode]
+    permission_map = {"get": "reports.view"}
+
+    def get(self, request):
+        start, end, sdt, edt = parse_range(request)
+        days = (end - start).days + 1
+        prev_sdt = day_start(start - timedelta(days=days))
+        allowed = allowed_branch_ids(request)
+        branches = Branch.objects.filter(business=request.business)
+        if allowed is not None:
+            branches = branches.filter(pk__in=allowed)
+        biz = request.business
+
+        def by_branch(qs, field="branch"):
+            return {r[field]: r for r in qs}
+
+        items = SaleItem.objects.filter(business=biz, sale__status="completed")
+        sales = by_branch(items.filter(sale__completed_at__gte=sdt, sale__completed_at__lt=edt)
+                          .values("sale__branch").annotate(sales=Sum(NET_GROSS_SALES), revenue=Sum(NET_REVENUE),
+                                                           cost=Sum(NET_COST)), "sale__branch")
+        prev = by_branch(items.filter(sale__completed_at__gte=prev_sdt, sale__completed_at__lt=sdt)
+                         .values("sale__branch").annotate(sales=Sum(NET_GROSS_SALES)), "sale__branch")
+        counts = by_branch(Sale.objects.filter(business=biz, status="completed", completed_at__gte=sdt,
+                                               completed_at__lt=edt).values("branch").annotate(n=Count("id")))
+        returns = by_branch(SaleReturn.objects.filter(business=biz, created_at__gte=sdt, created_at__lt=edt)
+                            .values("branch").annotate(t=Sum("refund_amount")))
+        expenses = by_branch(Expense.objects.filter(business=biz, status="approved", date__gte=start, date__lte=end)
+                             .values("branch").annotate(t=Sum("amount")))
+        stock = by_branch(StockLevel.objects.filter(business=biz, product__track_stock=True, product__is_active=True,
+                                                    quantity__gt=0)
+                          .values("branch").annotate(v=Sum(F("quantity") * F("product__cost_price"), output_field=MONEY)))
+        low = by_branch(StockLevel.objects.filter(business=biz, product__track_stock=True, product__is_active=True,
+                                                  quantity__lte=F("product__reorder_level"))
+                        .values("branch").annotate(n=Count("id")))
+        t_out = by_branch(StockTransfer.objects.filter(business=biz, created_at__gte=sdt, created_at__lt=edt)
+                          .exclude(status="cancelled").values("from_branch").annotate(n=Count("id")), "from_branch")
+        t_in = by_branch(StockTransfer.objects.filter(business=biz, status="received", received_at__gte=sdt,
+                                                      received_at__lt=edt).values("to_branch").annotate(n=Count("id")),
+                         "to_branch")
+        staff = {}
+        for u in User.objects.filter(business=biz, is_active=True).prefetch_related("branches"):
+            ids = {b.pk for b in u.branches.all()} | ({u.default_branch_id} if u.default_branch_id else set())
+            for bid in ids:
+                staff[bid] = staff.get(bid, 0) + 1
+
+        rows = []
+        for b in branches:
+            s_ = sales.get(b.pk, {})
+            amount = _d(s_.get("sales"))
+            gross = _d((s_.get("revenue") or ZERO) - (s_.get("cost") or ZERO))
+            exp = _d(expenses.get(b.pk, {}).get("t"))
+            n = counts.get(b.pk, {}).get("n", 0)
+            prev_amount = _d(prev.get(b.pk, {}).get("sales"))
+            if not b.is_active and not amount and not exp:
+                continue  # closed branch with nothing in the period
+            rows.append({
+                "branch": b.pk, "name": b.name, "code": b.code, "is_main": b.is_main, "is_warehouse": b.is_warehouse,
+                "is_active": b.is_active, "sales": amount, "transactions": n,
+                "average_sale": _d(amount / n) if n else _d(ZERO),
+                "cost_of_goods": _d(s_.get("cost")), "gross_profit": gross, "margin": _pct(gross, s_.get("revenue")),
+                "returns": _d(returns.get(b.pk, {}).get("t")), "expenses": exp, "net_profit": _d(gross - exp),
+                "previous_sales": prev_amount,
+                "growth": _pct(amount - prev_amount, prev_amount),
+                "stock_value": _d(stock.get(b.pk, {}).get("v")), "low_stock": low.get(b.pk, {}).get("n", 0),
+                "transfers_out": t_out.get(b.pk, {}).get("n", 0), "transfers_in": t_in.get(b.pk, {}).get("n", 0),
+                "staff": staff.get(b.pk, 0),
+            })
+        total_sales = sum((r["sales"] for r in rows), ZERO)
+        for r in rows:
+            r["share"] = _pct(r["sales"], total_sales)
+        rows.sort(key=lambda r: -r["sales"])
+
+        def total(k):
+            return _d(sum((r[k] for r in rows), ZERO))
+
+        n_total = sum(r["transactions"] for r in rows)
+        revenue_total = sum((sales.get(r["branch"], {}).get("revenue") or ZERO for r in rows), ZERO)
+        totals = {k: total(k) for k in ("sales", "cost_of_goods", "gross_profit", "returns", "expenses", "net_profit",
+                                         "previous_sales", "stock_value")}
+        totals.update(transactions=n_total, average_sale=_d(totals["sales"] / n_total) if n_total else _d(ZERO),
+                      margin=_pct(totals["gross_profit"], revenue_total),
+                      growth=_pct(totals["sales"] - totals["previous_sales"], totals["previous_sales"]),
+                      branches=len(rows))
+
+        if request.query_params.get("export"):
+            cols = [("name", "Branch"), ("sales", "Sales"), ("share", "Share %"), ("growth", "Growth %"),
+                    ("transactions", "Sales count"), ("average_sale", "Average sale"), ("gross_profit", "Gross profit"),
+                    ("margin", "Margin %"), ("expenses", "Expenses"), ("net_profit", "Net profit"),
+                    ("returns", "Returns"), ("stock_value", "Stock value"), ("low_stock", "Low stock items"),
+                    ("transfers_in", "Transfers in"), ("transfers_out", "Transfers out"), ("staff", "Staff")]
+            data = [[r[k] if r[k] is not None else "" for k, _ in cols] for r in rows]
+            data.append(["All branches"] + [totals.get(k, "") if totals.get(k) is not None else "" for k, _ in cols[1:]])
+            return export_response(request.query_params["export"], f"branch_comparison_{start}_{end}",
+                                   [h for _, h in cols], data, title=f"Branch comparison, {start} to {end}",
+                                   business=request.business)
+        return Response({"from": start, "to": end, "previous_from": start - timedelta(days=days),
+                         "rows": rows, "totals": totals})

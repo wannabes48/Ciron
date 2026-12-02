@@ -1,5 +1,5 @@
 // Public-site content in one place. Replace the placeholder contact details and the company's
-// legal name before launch; plan prices are a starting proposal, not wired to billing yet.
+// legal name before launch. Plan prices must match backend/billing/migrations/0002_seed_plans.py.
 
 export const SITE = {
   name: "Ciron",
@@ -8,8 +8,8 @@ export const SITE = {
   email: "hello@ciron.co.ke",
   supportEmail: "support@ciron.co.ke",
   privacyEmail: "privacy@ciron.co.ke",
-  phone: "+254 700 000 000", // TODO: real sales line
-  whatsapp: "254700000000", // TODO: real WhatsApp number, digits only
+  phone: "+254 745 131 817", // TODO: real sales line
+  whatsapp: "254745131817", // TODO: real WhatsApp number, digits only
   address: "Nairobi, Kenya", // TODO: office address
   hours: "Monday to Saturday, 08:00 to 19:00",
   legalUpdated: "22 Nov 2026",

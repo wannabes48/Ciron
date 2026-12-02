@@ -1,0 +1,72 @@
+# Production stack: docker compose --env-file backend/.env up -d --build
+# See DEPLOY.md for DNS, the wildcard certificate and first-run steps.
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ciron
+      POSTGRES_USER: ciron
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ciron"]
+      interval: 10s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+  api:
+    build: ./backend
+    restart: unless-stopped
+    env_file: backend/.env
+    environment:
+      DATABASE_URL: postgres://ciron:${POSTGRES_PASSWORD}@db:5432/ciron
+      REDIS_URL: redis://redis:6379/0
+      DEBUG: "0"
+    volumes: [media:/app/media]
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_started }
+
+  # Scheduled jobs: alerts, daily summaries, recurring expenses, eTIMS retries, stale M-Pesa prompts.
+  worker:
+    build: ./backend
+    restart: unless-stopped
+    env_file: backend/.env
+    environment:
+      DATABASE_URL: postgres://ciron:${POSTGRES_PASSWORD}@db:5432/ciron
+      REDIS_URL: redis://redis:6379/0
+      DEBUG: "0"
+    command: python manage.py run_jobs --loop --interval 60
+    volumes: [media:/app/media]
+    depends_on: [api]
+
+  web:
+    build:
+      context: ./frontend
+      args: { VITE_ROOT_DOMAIN: "${CIRON_ROOT_DOMAIN:-ciron.co.ke}" }
+    restart: unless-stopped
+    environment: { CIRON_ROOT_DOMAIN: "${CIRON_ROOT_DOMAIN:-ciron.co.ke}" }
+    ports: ["80:80", "443:443"]
+    volumes:
+      - media:/srv/media:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+      - ./deploy/certbot-www:/var/www/certbot:ro
+    depends_on: [api]
+
+  # Nightly compressed database dump, 14 days kept, in ./deploy/backups (copy it off the server too).
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    volumes: ["./deploy/backups:/backups", "./deploy/backup.sh:/backup.sh:ro"]
+    entrypoint: ["sh", "-c", "while true; do sh /backup.sh; sleep 86400; done"]
+    depends_on: [db]
+
+volumes:
+  pgdata:
+  media:

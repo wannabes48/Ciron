@@ -24,4 +24,6 @@ def create_business(*, name, subdomain, owner_username, owner_password, owner_na
                                      default_branch=branch)
     Unit.objects.bulk_create([Unit(business=business, name=n, abbreviation=a, allows_decimal=d) for n, a, d in DEFAULT_UNITS])
     ExpenseCategory.objects.bulk_create([ExpenseCategory(business=business, name=n) for n in DEFAULT_EXPENSE_CATEGORIES])
+    from billing.services import start_trial
+    start_trial(business)
     return business, owner

@@ -46,6 +46,10 @@ class UserSerializer(TenantModelSerializer):
                 qs = qs.exclude(pk=self.instance.pk)
             if qs.exists():
                 raise serializers.ValidationError({"username": "This username is taken."})
+        branches = attrs["branches"] if "branches" in attrs else (list(self.instance.branches.all()) if self.instance else [])
+        default = attrs["default_branch"] if "default_branch" in attrs else getattr(self.instance, "default_branch", None)
+        if branches and default is not None and default not in branches:
+            raise serializers.ValidationError({"default_branch": "The default branch must be one of the employee's branches."})
         return attrs
 
     def _apply_secrets(self, user, password, pin):
@@ -72,6 +76,25 @@ class UserSerializer(TenantModelSerializer):
 
 class BusinessSerializer(serializers.ModelSerializer):
     payment_methods = serializers.ListField(read_only=True)
+    mpesa_stk = serializers.SerializerMethodField()
+    subscription = serializers.SerializerMethodField()
+
+    def get_subscription(self, obj):
+        from billing.services import subscription_for
+
+        sub = subscription_for(obj)
+        if sub is None:
+            return None
+        return {"status": sub.status, "plan": sub.plan.name, "plan_code": sub.plan.code, "days_left": sub.days_left,
+                "writable": sub.writable, "features": sub.plan.features if sub.status != "trial" else ["*"]}
+
+    def get_mpesa_stk(self, obj):
+        """True when the till can send M-Pesa payment prompts."""
+        cfg = getattr(obj, "mpesa", None)
+        try:
+            return bool(cfg and cfg.is_configured and cfg.stk_enabled and cfg.passkey)
+        except Exception:  # noqa: BLE001 - related object missing
+            return False
 
     class Meta:
         model = Business

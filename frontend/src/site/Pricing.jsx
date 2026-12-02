@@ -5,8 +5,8 @@ import { SiteButton } from "./SiteLayout";
 import { COMPARISON, ENTERPRISE, PLANS, TRIAL_DAYS, money } from "./config";
 
 const FAQ = [
-  ["How does the free trial work?", `You get ${TRIAL_DAYS} days of the Growth plan with no card needed. At the end, choose a plan and pay by M-Pesa, card or bank transfer. If you do nothing, your shop becomes read-only; your data is kept for 90 days.`],
-  ["How do I pay?", "Monthly or yearly, by M-Pesa Paybill, card or bank transfer. You get a receipt by email and SMS. Yearly plans cost the same as 10 months."],
+  ["How does the free trial work?", `You get ${TRIAL_DAYS} days with every feature unlocked and no card needed. At the end, choose a plan and pay by M-Pesa. If you do nothing, your shop becomes read-only: you can still see everything and download a backup, and your data is kept for 90 days.`],
+  ["How do I pay?", "Monthly or yearly, by M-Pesa Paybill with your shop address as the account number; your plan is extended within a minute. Bank transfer works too. Yearly plans cost the same as 10 months."],
   ["Can I change plans later?", "Yes, at any time from Settings. Upgrades take effect straight away and you only pay the difference for the rest of the month. Downgrades start on your next billing date."],
   ["Is VAT included in these prices?", "Prices shown are what you pay per month, in Kenyan shillings, including VAT."],
   ["Do I need special hardware?", "No. Ciron runs in the browser on any laptop, tablet or phone. USB and Bluetooth barcode scanners and 58 mm or 80 mm receipt printers work without setup."],

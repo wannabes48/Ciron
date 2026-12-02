@@ -41,6 +41,7 @@ class HasPermissionCode(permissions.BasePermission):
         if not request.user or not request.user.is_authenticated:
             return False
         resolve_tenant(request)
+        self._check_subscription(request, view)
         action = getattr(view, "action", None) or request.method.lower()
         code = getattr(view, "permission_map", {}).get(action)
         if code is None:
@@ -51,6 +52,25 @@ class HasPermissionCode(permissions.BasePermission):
         if code == "*":
             return True
         return request.user.has_code(code)
+
+    @staticmethod
+    def _check_subscription(request, view):
+        """Expired trial / unpaid plan: the shop can still look and export, but not record anything new.
+        Suspended: nothing but the billing page."""
+        business = getattr(request, "business", None)
+        if business is None or getattr(view, "allow_when_locked", False):
+            return
+        from billing.services import subscription_for
+
+        sub = subscription_for(business)
+        if sub is None:
+            return
+        status = sub.status
+        if status == "suspended":
+            raise PermissionDenied("This shop is suspended. Contact Ciron support.")
+        if status == "expired" and request.method not in permissions.SAFE_METHODS:
+            raise PermissionDenied("Your Ciron subscription has ended, so the shop is read-only. "
+                                   "Pay for a plan in Settings › Billing to keep selling.")
 
 
 def require(request, code):

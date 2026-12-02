@@ -1,13 +1,14 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { AlertTriangle, ArrowRight, PackageX, ShoppingCart } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { Badge, Button, Card, PageHeader, StatusBadge, Table, useApi } from "../components/ui";
 import { useAuth } from "../lib/auth";
-import { dateTime, money, num, PAYMENT_LABELS, qty, short } from "../lib/format";
+import { BranchBars } from "../components/BranchComparison";
+import { dateTime, money, num, PAYMENT_LABELS, qty, short, today } from "../lib/format";
 
 // Categorical slots 1 & 2 of the validated reference palette.
-const SERIES = { retail: "#2a78d6", wholesale: "#eb6834" };
+const SERIES = { retail: "#2F55CA", wholesale: "#EB6505" };
 
 function Stat({ label, value, sub, tone }) {
   return (
@@ -36,10 +37,45 @@ function ChartTooltip({ active, payload, label }) {
   );
 }
 
+// Consolidated view: today's figures side by side for every branch. Click a branch to open its own dashboard.
+function BranchesToday({ onPick }) {
+  const day = today();
+  const { data, reload } = useApi("/reports/branches/", { from: day, to: day });
+  useEffect(() => {
+    let t;
+    const onLive = (e) => { if (e.detail?.type === "sale") { clearTimeout(t); t = setTimeout(reload, 1500); } };
+    window.addEventListener("ciron:live", onLive);
+    return () => { clearTimeout(t); window.removeEventListener("ciron:live", onLive); };
+  }, [reload]);
+  if (!data?.rows?.length) return null;
+  return (
+    <Card title="Branches today" className="mt-4" bodyClass="p-0"
+      actions={<Link to="/reports?tab=branches" className="text-xs font-medium text-brand-700">Compare branches</Link>}>
+      <div className="grid gap-4 p-4 lg:grid-cols-[1fr_1.4fr]">
+        <BranchBars rows={data.rows} metric="sales" />
+        <Table rows={data.rows} rowKey="branch" onRowClick={(r) => onPick(r.branch)} columns={[
+          { key: "name", label: "Branch", render: (r) => <span className="font-medium">{r.name}</span> },
+          { key: "transactions", label: "Sales #", align: "right" },
+          { key: "gross_profit", label: "Gross profit", align: "right", render: (r) => num(r.gross_profit) },
+          { key: "growth", label: "vs yesterday", align: "right", render: (r) => r.growth === null ? "—" : <span className={r.growth < 0 ? "text-rose-600" : "text-emerald-700"}>{r.growth > 0 ? "+" : ""}{r.growth}%</span> },
+          { key: "low_stock", label: "Low stock", align: "right", render: (r) => r.low_stock ? <span className="text-amber-700">{r.low_stock}</span> : 0 },
+        ]} />
+      </div>
+    </Card>
+  );
+}
+
 export default function Dashboard() {
   const { can, user } = useAuth();
   const [branch, setBranch] = useState("all");
-  const { data: d, loading, error } = useApi("/reports/dashboard/", { branch });
+  const { data: d, loading, error, reload } = useApi("/reports/dashboard/", { branch });
+  // A sale anywhere in the shop updates today's figures within a few seconds (debounced).
+  useEffect(() => {
+    let t;
+    const onLive = (e) => { if (e.detail?.type === "sale") { clearTimeout(t); t = setTimeout(reload, 1500); } };
+    window.addEventListener("ciron:live", onLive);
+    return () => { clearTimeout(t); window.removeEventListener("ciron:live", onLive); };
+  }, [reload]);
   const { branches } = useAuth();
 
   if (error) return <div className="p-6 text-rose-600">{error}</div>;
@@ -82,6 +118,8 @@ export default function Dashboard() {
         <Stat label="Out of stock" value={d.inventory.out_of_stock_count} sub={d.inventory.expiring_batches ? `${d.inventory.expiring_batches} batches expiring ≤30 days` : "products"} tone={d.inventory.out_of_stock_count ? "bad" : undefined} />
       </div>
 
+      {branch === "all" && branches.length > 1 && can("reports.view") && <BranchesToday onPick={(id) => setBranch(String(id))} />}
+
       <div className="mt-4 grid gap-4 lg:grid-cols-3">
         <Card title="Sales — last 30 days" className="lg:col-span-2"
           actions={<div className="flex items-center gap-3 text-xs text-slate-600">
@@ -91,11 +129,11 @@ export default function Dashboard() {
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={d.chart} margin={{ top: 4, right: 4, bottom: 0, left: 0 }} barCategoryGap="20%">
-                <CartesianGrid vertical={false} stroke="#e2e8f0" />
-                <XAxis dataKey="date" tickLine={false} axisLine={false} tick={{ fontSize: 11, fill: "#64748b" }} minTickGap={24}
+                <CartesianGrid vertical={false} stroke="#D7DDE7" />
+                <XAxis dataKey="date" tickLine={false} axisLine={false} tick={{ fontSize: 11, fill: "#5D626B" }} minTickGap={24}
                   tickFormatter={(v) => new Date(v).toLocaleDateString("en-KE", { day: "numeric", month: "short" })} />
-                <YAxis tickLine={false} axisLine={false} tick={{ fontSize: 11, fill: "#64748b" }} tickFormatter={short} width={44} />
-                <Tooltip content={<ChartTooltip />} cursor={{ fill: "#f1f5f9" }} />
+                <YAxis tickLine={false} axisLine={false} tick={{ fontSize: 11, fill: "#5D626B" }} tickFormatter={short} width={44} />
+                <Tooltip content={<ChartTooltip />} cursor={{ fill: "#F1F6FE" }} />
                 <Bar dataKey="retail" name="Retail" stackId="s" fill={SERIES.retail} stroke="#fff" strokeWidth={1} />
                 <Bar dataKey="wholesale" name="Wholesale" stackId="s" fill={SERIES.wholesale} stroke="#fff" strokeWidth={1} radius={[4, 4, 0, 0]} />
               </BarChart>

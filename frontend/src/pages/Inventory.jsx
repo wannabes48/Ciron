@@ -24,6 +24,7 @@ export default function Inventory() {
         { value: "stocktakes", label: "Stocktake" },
         { value: "expiry", label: "Batches & expiry" },
         { value: "reorder", label: "Reorder" },
+        { value: "serials", label: "Serial numbers" },
       ]} />
       {tab === "movements" && <Movements />}
       {tab === "adjustments" && <Adjustments canApprove={can("stock.approve")} canManage={can("stock.manage")} />}
@@ -31,6 +32,7 @@ export default function Inventory() {
       {tab === "stocktakes" && <Stocktakes canManage={can("stock.manage")} canApprove={can("stock.approve")} />}
       {tab === "expiry" && <Expiry />}
       {tab === "reorder" && <Reorder />}
+      {tab === "serials" && <Serials />}
     </div>
   );
 }
@@ -291,6 +293,30 @@ function Reorder() {
         { key: "avg_daily_sales", label: "Avg daily sales", align: "right", render: (r) => qty(r.avg_daily_sales) },
         { key: "suggested_quantity", label: "Suggested order", align: "right", render: (r) => <span className="font-semibold">{qty(r.suggested_quantity)}</span> },
       ]} />
+    </Card>
+  );
+}
+
+function Serials() {
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState("");
+  const [page, setPage] = useState(1);
+  const { data, loading } = useApi("/stock/serials/", { search, status, page });
+  return (
+    <Card bodyClass="p-0">
+      <div className="flex flex-wrap gap-2 border-b border-slate-100 p-3">
+        <Input value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} placeholder="Serial / IMEI or product" className="max-w-xs font-mono" />
+        <Select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }} className="max-w-[180px]"
+          options={[{ value: "", label: "Any status" }, { value: "in_stock", label: "In stock" }, { value: "sold", label: "Sold" }, { value: "damaged", label: "Damaged" }]} />
+      </div>
+      <Table loading={loading} rows={data?.results} empty="No serial numbers yet. They are recorded when serial-tracked products are received or sold." columns={[
+        { key: "serial", label: "Serial", render: (r) => <span className="font-mono">{r.serial}</span> },
+        { key: "product_name", label: "Product" }, { key: "branch_name", label: "Branch" },
+        { key: "status", label: "Status", render: (r) => <Badge color={{ in_stock: "green", sold: "blue", damaged: "red", returned: "amber" }[r.status] || "slate"}>{r.status.replace("_", " ")}</Badge> },
+        { key: "sale_number", label: "Sold on", render: (r) => r.sale_number ? `${r.sale_number} · ${date(r.sold_at)}` : "—" },
+        { key: "customer_name", label: "Customer", render: (r) => r.customer_name || "—" },
+      ]} />
+      <Pager data={data} page={page} setPage={setPage} />
     </Card>
   );
 }

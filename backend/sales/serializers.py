@@ -9,11 +9,16 @@ from .models import PAYMENT_METHODS, Payment, Sale, SaleItem, SaleReturn, SaleRe
 
 
 class SaleItemSerializer(serializers.ModelSerializer):
+    serials = serializers.SerializerMethodField()
+
+    def get_serials(self, obj):
+        return [s.serial for s in obj.serialnumber_set.all()]
+
     class Meta:
         model = SaleItem
         fields = ["id", "product", "product_name", "unit", "unit_name", "quantity", "base_quantity", "unit_price",
                   "price_rule", "discount", "allocated_sale_discount", "tax_rate", "tax_amount", "line_total",
-                  "returned_quantity"]
+                  "returned_quantity", "serials"]
 
 
 class PaymentSerializer(serializers.ModelSerializer):
@@ -48,11 +53,19 @@ class SaleDetailSerializer(SaleListSerializer):
     payments = PaymentSerializer(many=True, read_only=True)
     customer_phone = serializers.CharField(source="customer.phone", read_only=True, default=None)
     customer_kra_pin = serializers.CharField(source="customer.kra_pin", read_only=True, default=None)
+    etims = serializers.SerializerMethodField()
+
+    def get_etims(self, obj):
+        rec = next((r for r in obj.etims_records.all() if r.kind == "sale"), None)
+        if rec is None:
+            return None
+        return {"id": rec.id, "status": rec.status, "cu_invoice_number": rec.cu_invoice_number, "qr_url": rec.qr_url,
+                "signature": rec.signature, "error": rec.error}
 
     class Meta(SaleListSerializer.Meta):
         fields = SaleListSerializer.Meta.fields + [
             "items", "payments", "subtotal", "discount_total", "sale_discount", "tax_total", "change_given",
-            "notes", "valid_until", "voided_reason", "customer_phone", "customer_kra_pin", "etims_invoice_number"]
+            "notes", "valid_until", "voided_reason", "customer_phone", "customer_kra_pin", "etims_invoice_number", "etims"]
 
 
 # ---- Checkout input --------------------------------------------------------
@@ -63,6 +76,7 @@ class CartItemSerializer(serializers.Serializer):
     quantity = serializers.DecimalField(max_digits=14, decimal_places=3)
     discount = serializers.DecimalField(max_digits=14, decimal_places=2, required=False, default=0)
     unit_price = serializers.DecimalField(max_digits=14, decimal_places=2, required=False, allow_null=True)
+    serials = serializers.ListField(child=serializers.CharField(max_length=100), required=False, default=list)
 
 
 class PaymentInputSerializer(serializers.Serializer):
@@ -86,6 +100,8 @@ class CheckoutSerializer(serializers.Serializer):
     valid_until = serializers.DateField(required=False, allow_null=True)
     hold_label = serializers.CharField(required=False, allow_blank=True, max_length=60)
     notes = serializers.CharField(required=False, allow_blank=True, max_length=255)
+    client_id = serializers.CharField(required=False, allow_blank=True, max_length=40)
+    offline_at = serializers.DateTimeField(required=False, allow_null=True)
 
 
 class PricePreviewSerializer(serializers.Serializer):
@@ -99,6 +115,7 @@ class ReturnItemInputSerializer(serializers.Serializer):
     sale_item = TenantPKField(queryset=SaleItem.objects.all())
     quantity = serializers.DecimalField(max_digits=14, decimal_places=3)
     restock = serializers.BooleanField(default=True)
+    serials = serializers.ListField(child=serializers.CharField(max_length=100), required=False, default=list)
 
 
 class ReturnInputSerializer(serializers.Serializer):

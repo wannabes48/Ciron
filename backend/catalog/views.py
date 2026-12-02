@@ -6,6 +6,7 @@ from django.db import transaction
 from django.db.models import Count, F, DecimalField, OuterRef, Prefetch, Q, Subquery, Sum, Value
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
+from django.utils import timezone
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
@@ -17,8 +18,8 @@ from crm.models import Customer
 from inventory.models import StockLevel
 from inventory.services import move_stock
 
-from .models import Brand, Category, CustomerPrice, PriceTier, Product, ProductUnit, Unit
-from .pricing import quote_price
+from .models import Brand, BranchPrice, Category, CustomerPrice, PriceTier, Product, ProductUnit, Unit
+from .pricing import branch_prices, quote_price
 from .serializers import (BrandSerializer, CategorySerializer, CustomerPriceSerializer, ProductSerializer,
                           UnitSerializer)
 
@@ -56,7 +57,7 @@ class ProductViewSet(TenantViewSet):
     search_fields = ["name", "sku", "barcode", "units__barcode"]
     filterset_fields = ["category", "brand", "is_active", "tax_type", "track_batches"]
     ordering_fields = ["name", "retail_price", "created_at", "stock"]
-    permission_map = {"pos_search": "pos.sell", "pos_catalog": "pos.sell", "quote": "pos.sell", "export_csv": "products.view",
+    permission_map = {"pos_search": "pos.sell", "pos_catalog": "pos.sell", "offline_catalog": "pos.sell", "quote": "pos.sell", "export_csv": "products.view",
                       "import_csv": "products.manage", "upload_image": "products.manage"}
 
     def get_queryset(self):
@@ -64,6 +65,7 @@ class ProductViewSet(TenantViewSet):
             "units",
             Prefetch("price_tiers", queryset=PriceTier.objects.select_related("unit")),
             "customer_prices",
+            Prefetch("branch_prices", queryset=BranchPrice.objects.select_related("branch")),
         )
         branch = self.request.branch
         stock_sq = StockLevel.objects.filter(product=OuterRef("pk"), branch=branch).values("quantity")[:1]
@@ -79,6 +81,8 @@ class ProductViewSet(TenantViewSet):
         return qs.distinct()
 
     def perform_create(self, serializer):
+        from billing.services import check_limit
+        check_limit(self.request.business, "products")
         product = serializer.save(business=self.request.business)
         opening = self.request.data.get("opening_stock")
         if opening not in (None, "", 0, "0"):
@@ -89,9 +93,17 @@ class ProductViewSet(TenantViewSet):
         AuditLog.log(self.request.business, self.request.user, "product.created", product, self.request)
 
     def perform_update(self, serializer):
+        def bp_snapshot(p):
+            return {bp.branch.name: f"{bp.retail_price}/{bp.wholesale_price}/{bp.min_price}"
+                    for bp in p.branch_prices.select_related("branch")}
+
         before = {f: getattr(serializer.instance, f) for f in ("retail_price", "wholesale_price", "min_price", "cost_price")}
+        before_bp = bp_snapshot(serializer.instance)
         product = serializer.save()
         changed = {f: f"{before[f]} -> {getattr(product, f)}" for f in before if before[f] != getattr(product, f)}
+        after_bp = bp_snapshot(product)
+        if after_bp != before_bp:
+            changed["branch_prices"] = f"{before_bp or 'none'} -> {after_bp or 'none'}"
         AuditLog.log(self.request.business, self.request.user, "product.updated", product, self.request, **changed)
 
     def perform_destroy(self, instance):
@@ -111,6 +123,12 @@ class ProductViewSet(TenantViewSet):
         product.image = request.FILES["image"]
         product.save(update_fields=["image"])
         return Response(self.get_serializer(product).data)
+
+    def get_serializer_context(self):
+        ctx = super().get_serializer_context()
+        if self.action in ("pos_search", "pos_catalog"):
+            ctx["effective_prices"] = True
+        return ctx
 
     @action(detail=False)
     def pos_search(self, request):
@@ -132,6 +150,40 @@ class ProductViewSet(TenantViewSet):
         for t in terms:
             qs = qs.filter(Q(name__icontains=t) | Q(sku__icontains=t) | Q(brand__name__icontains=t))
         return Response({"exact": False, "results": self.get_serializer(qs[:20], many=True).data})
+
+    @action(detail=False)
+    def offline_catalog(self, request):
+        """Everything a till needs to keep selling without internet: products with packs, tiers and stock for this
+        branch, customers with special prices, and the shop's tax settings. Compact on purpose."""
+        from crm.models import Customer
+
+        b = request.business
+        products = []
+        for p in self.get_queryset().filter(is_active=True).order_by("name"):
+            bp = branch_prices(p, request.branch)  # the till sells at its own branch's prices
+            products.append({
+                "id": p.id, "name": p.name, "sku": p.sku, "barcode": p.barcode, "unit_abbr": p.unit.abbreviation,
+                "unit_allows_decimal": p.unit.allows_decimal, "category": p.category_id,
+                "retail_price": bp.retail_price, "wholesale_price": bp.wholesale_price, "min_price": bp.min_price,
+                "wholesale_min_qty": p.wholesale_min_qty, "tax_type": p.tax_type, "track_stock": p.track_stock,
+                "track_serials": p.track_serials, "reorder_level": p.reorder_level, "stock": p.stock,
+                "image": p.image.url if p.image else None,
+                "units": [{"id": u.id, "name": u.name, "factor": u.factor, "barcode": u.barcode,
+                           "retail_price": u.retail_price, "wholesale_price": u.wholesale_price} for u in p.units.all()],
+                "tiers": [{"unit": t.unit_id, "min_quantity": t.min_quantity, "price": t.price,
+                           "customer_category": t.customer_category} for t in p.price_tiers.all()],
+                "customer_prices": [{"customer": cp.customer_id, "unit": cp.unit_id, "price": cp.price}
+                                    for cp in p.customer_prices.all()],
+            })
+        customers = list(Customer.objects.filter(business=b, is_active=True).order_by("name")
+                         .values("id", "name", "phone", "category", "credit_limit", "balance", "discount_percent", "kra_pin"))
+        return Response({
+            "generated_at": timezone.now(), "branch": request.branch.pk if request.branch else None,
+            "settings": {"vat_registered": b.vat_registered, "vat_rate": b.vat_rate, "prices_include_vat": b.prices_include_vat,
+                         "allow_negative_stock": b.allow_negative_stock},
+            "categories": list(Category.objects.filter(business=b).values("id", "name")),
+            "products": products, "customers": customers,
+        })
 
     @action(detail=False)
     def pos_catalog(self, request):
@@ -177,7 +229,7 @@ class ProductViewSet(TenantViewSet):
         unit = product.units.filter(pk=request.data.get("unit")).first() if request.data.get("unit") else None
         customer = Customer.objects.filter(business=request.business, pk=request.data.get("customer")).first()
         q = quote_price(product, Decimal(str(request.data.get("quantity", 1))), unit=unit, customer=customer,
-                        sale_type=request.data.get("sale_type", "retail"))
+                        sale_type=request.data.get("sale_type", "retail"), branch=request.branch)
         return Response({"unit_price": q.unit_price, "rule": q.rule, "base_quantity": q.base_quantity,
                          "min_unit_price": q.min_unit_price})
 

@@ -31,6 +31,8 @@ class Expense(TenantModel):
     reference = models.CharField(max_length=60, blank=True)
     receipt = models.FileField(upload_to="expense_receipts/", blank=True, null=True)
     recurrence = models.CharField(max_length=10, choices=RECURRENCE, blank=True, default="")
+    next_due = models.DateField(null=True, blank=True, help_text="When the next copy of a recurring expense is created")
+    recurring_parent = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="occurrences")
     status = models.CharField(max_length=10, choices=STATUS, default="pending")
     recorded_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
     approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")

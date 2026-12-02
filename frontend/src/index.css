@@ -1,12 +1,69 @@
 @import "tailwindcss";
 
+/* App palette = Ciron Design System. The app's utility classes keep their names (brand-*, slate-*, emerald-*…)
+   but resolve to the design tokens, so every screen follows the system without per-screen rewrites.
+   brand-600 is the action colour (Ciron Blue, white text 6.4:1); brand-700 is hover and link text. */
 @theme {
-  --color-brand-50: #ecfdf5;
-  --color-brand-100: #d1fae5;
-  --color-brand-500: #10b981;
-  --color-brand-600: #059669;
-  --color-brand-700: #047857;
-  --color-brand-900: #064e3b;
+  --color-brand-50: #f2f6fe;
+  --color-brand-100: #e5edff;
+  --color-brand-200: #cddcff;
+  --color-brand-300: #acc5fe;
+  --color-brand-400: #86a9fe;
+  --color-brand-500: #618cfe;
+  --color-brand-600: #2f55ca;
+  --color-brand-700: #2240a2;
+  --color-brand-800: #192f75;
+  --color-brand-900: #192f75;
+
+  /* Cool slate neutrals. Text steps are darkened so hints (slate-400) and meta text (slate-500) reach 4.5:1
+     on white; slate-300 is the 3:1 input border; slate-900 is the brand ink used for dark surfaces. */
+  --color-slate-50: #f1f6fe;
+  --color-slate-100: #e7edf8;
+  --color-slate-200: #d7dde7;
+  --color-slate-300: #8e949e;
+  --color-slate-400: #6b7079;
+  --color-slate-500: #5d626b;
+  --color-slate-600: #474c55;
+  --color-slate-700: #32373f;
+  --color-slate-800: #1a2133;
+  --color-slate-900: #0c111b;
+  --color-slate-950: #070a11;
+
+  /* Status colours: success, warning, danger, info (always shown with a word, never colour alone). */
+  --color-emerald-50: #e9fbed;
+  --color-emerald-100: #cdf3d7;
+  --color-emerald-200: #a9e6bb;
+  --color-emerald-500: #09914a;
+  --color-emerald-600: #01763a;
+  --color-emerald-700: #01763a;
+  --color-emerald-800: #015c2d;
+  --color-amber-50: #fef5e3;
+  --color-amber-100: #fde9c2;
+  --color-amber-200: #f7d690;
+  --color-amber-500: #bd8a05;
+  --color-amber-600: #9a6f00;
+  --color-amber-700: #7e5b00;
+  --color-amber-800: #6a4c00;
+  --color-amber-900: #4f3900;
+  --color-rose-50: #fef3f2;
+  --color-rose-100: #fde2df;
+  --color-rose-200: #f8c4be;
+  --color-rose-500: #c8282e;
+  --color-rose-600: #b41a20;
+  --color-rose-700: #96151a;
+  --color-rose-800: #7a1115;
+  --color-sky-50: #ecf8fe;
+  --color-sky-100: #d5effc;
+  --color-sky-600: #026b8f;
+  --color-sky-700: #026b8f;
+  --color-sky-800: #025a78;
+  --color-sky-900: #01475f;
+
+  /* Shape: controls 10px, cards 14px, sheets 20px. */
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --radius-2xl: 20px;
+
   --font-sans: "Geist", ui-sans-serif, system-ui, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
@@ -199,7 +256,22 @@ body,
 }
 
 body {
-  @apply bg-slate-100 text-slate-800 antialiased;
+  @apply bg-slate-50 text-slate-900 antialiased;
+}
+
+/* Every interactive element shows a 2px Ciron focus ring, never removed (design system "Focus"). */
+:focus-visible {
+  outline: 2px solid var(--color-brand-500);
+  outline-offset: 2px;
+}
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: none; /* inputs show border + ring instead */
+}
+button,
+a {
+  transition-duration: 120ms;
 }
 
 .tabular {

@@ -12,6 +12,11 @@ from catalog.pricing import money, product_tax_rate, quote_price, split_tax
 from core.models import AuditLog, Counter
 from crm.models import Customer
 from inventory.services import move_stock
+from core.live import broadcast
+from etims.services import queue_on_commit as etims_queue
+from inventory import serials as serial_svc
+from mpesa.services import check_code_available as check_mpesa_code
+from mpesa.services import link_payment as link_mpesa_payment
 
 from .models import Payment, Sale, SaleItem, SaleReturn, SaleReturnItem
 
@@ -27,7 +32,7 @@ def open_shift_for(user, branch):
     return Shift.objects.filter(user=user, branch=branch, closed_at__isnull=True).first()
 
 
-def price_lines(*, business, user, customer, sale_type, items, sale_discount=ZERO):
+def price_lines(*, business, user, customer, sale_type, items, sale_discount=ZERO, branch=None):
     """Price every cart line and allocate the sale-level discount. Pure: writes nothing."""
     if not items:
         raise ValidationError({"items": "The cart is empty."})
@@ -43,28 +48,35 @@ def price_lines(*, business, user, customer, sale_type, items, sale_discount=ZER
         if not product.unit.allows_decimal and unit is None and qty != qty.to_integral_value():
             raise ValidationError({"items": f"{product.name} is sold in whole {product.unit.name}s only."})
 
-        q = quote_price(product, qty, unit=unit, customer=customer, sale_type=sale_type)
+        q = quote_price(product, qty, unit=unit, customer=customer, sale_type=sale_type, branch=branch)
         price, rule = q.unit_price, q.rule
+        # "fixed" lines come from an approved sales order: price and discount were agreed (and authorised)
+        # when the order was confirmed, so they are billed exactly as agreed.
+        fixed = bool(item.get("fixed"))
         override = item.get("unit_price")
-        if override is not None and money(override) != price:
+        if fixed:
+            price, rule = money(override), item.get("rule") or "order"
+        elif override is not None and money(override) != price:
             if money(override) < price:
                 _require(user, "sales.override_price")
             price, rule = money(override), "manual"
 
         gross = money(price * qty)
         discount = money(item.get("discount") or ZERO)
-        if discount:
+        if discount and not fixed:
             _require(user, "sales.discount")
-        if customer is not None and customer.discount_percent:
+        if customer is not None and customer.discount_percent and not fixed:
             discount += money(gross * customer.discount_percent / 100)
         discount = min(discount, gross)
         net = gross - discount
 
-        if q.min_unit_price is not None and net < money(q.min_unit_price * qty) and not user.has_code("sales.override_price"):
+        if (not fixed and q.min_unit_price is not None and net < money(q.min_unit_price * qty)
+                and not user.has_code("sales.override_price")):
             raise ValidationError({"items": f"{product.name} cannot be sold below KSh {q.min_unit_price} per {unit.name if unit else product.unit.name}."})
 
         lines.append(dict(product=product, unit=unit, quantity=qty, base_quantity=q.base_quantity, unit_price=price,
-                          rule=rule, gross=gross, discount=discount, net=net, tax_rate=product_tax_rate(product, business)))
+                          rule=rule, gross=gross, discount=discount, net=net, tax_rate=product_tax_rate(product, business),
+                          serials=serial_svc.clean(item.get("serials"))))
 
     sale_discount = money(sale_discount or ZERO)
     net_total = sum((l["net"] for l in lines), ZERO)
@@ -93,7 +105,9 @@ def price_lines(*, business, user, customer, sale_type, items, sale_discount=ZER
 
 
 @transaction.atomic
-def checkout(*, business, branch, user, data, request=None):
+def checkout(*, business, branch, user, data, request=None, from_order=False):
+    """from_order=True: invoicing a delivery of an approved sales order (no till/shift, credit was approved
+    with the order, the credit limit still applies)."""
     action = data.get("action", "complete")
     customer = data.get("customer")
     if customer is not None:
@@ -101,7 +115,7 @@ def checkout(*, business, branch, user, data, request=None):
     sale_type = data.get("sale_type") or ("wholesale" if customer and customer.category != "retail" else "retail")
 
     lines, totals = price_lines(business=business, user=user, customer=customer, sale_type=sale_type,
-                                items=data["items"], sale_discount=data.get("sale_discount"))
+                                items=data["items"], sale_discount=data.get("sale_discount"), branch=branch)
 
     sale = data.get("sale")
     if sale is not None:
@@ -130,7 +144,11 @@ def checkout(*, business, branch, user, data, request=None):
         _save_items(sale, lines)
         return sale
 
-    _require(user, "pos.sell")
+    if not from_order:
+        _require(user, "pos.sell")
+    for l in lines:
+        if l["product"].track_serials:
+            serial_svc.expect_count(l["product"], l["base_quantity"], l["serials"])
     # --- payments ---------------------------------------------------------
     payments = data.get("payments") or []
     allowed = set(business.payment_methods)
@@ -139,8 +157,14 @@ def checkout(*, business, branch, user, data, request=None):
             raise ValidationError({"payments": f"Payment method '{p['method']}' is not enabled."})
         if Decimal(p["amount"]) <= 0:
             raise ValidationError({"payments": "Payment amounts must be positive."})
-        if p["method"] == "mpesa" and not p.get("reference"):
-            raise ValidationError({"payments": "Enter the M-Pesa transaction code."})
+        if p["method"] == "mpesa":
+            if not p.get("reference"):
+                raise ValidationError({"payments": "Enter the M-Pesa transaction code."})
+            p["reference"] = p["reference"].strip().upper()
+            check_mpesa_code(business, p["reference"], p["amount"])
+    mpesa_codes = [p["reference"] for p in payments if p["method"] == "mpesa"]
+    if len(mpesa_codes) != len(set(mpesa_codes)):
+        raise ValidationError({"payments": "The same M-Pesa code is entered twice."})
     total = totals["total"]
     tendered = sum((Decimal(p["amount"]) for p in payments), ZERO)
     non_cash = sum((Decimal(p["amount"]) for p in payments if p["method"] != "cash"), ZERO)
@@ -153,7 +177,11 @@ def checkout(*, business, branch, user, data, request=None):
     if balance > 0:
         if customer is None:
             raise ValidationError({"payments": f"KSh {balance} is unpaid. Select a customer to sell on credit."})
-        _require(user, "sales.credit")
+        if not from_order:
+            _require(user, "sales.credit")
+        sub = getattr(business, "subscription", None)
+        if sub is not None and not sub.has_feature("credit"):
+            raise ValidationError({"payments": f"Credit sales are not in the {sub.plan.name} plan. Take full payment or upgrade."})
         if customer.credit_limit <= 0:
             raise ValidationError({"payments": f"{customer.name} has no credit facility."})
         if customer.balance + balance > customer.credit_limit:
@@ -162,6 +190,9 @@ def checkout(*, business, branch, user, data, request=None):
         sale.due_date = data.get("due_date") or (timezone.localdate() + timedelta(days=customer.payment_terms_days))
 
     now = timezone.now()
+    sale.client_id = data.get("client_id") or ""
+    if data.get("offline_at"):
+        sale.offline_at = data["offline_at"]
     sale.status = "completed"
     sale.number = Counter.next(business, "S")
     sale.amount_paid = paid
@@ -171,10 +202,13 @@ def checkout(*, business, branch, user, data, request=None):
     sale.created_at = now
     sale.cashier = user
     sale.branch = branch
-    sale.shift = open_shift_for(user, branch)
+    sale.shift = None if from_order else open_shift_for(user, branch)
     sale.save()
 
     items = _save_items(sale, lines)
+    for item, l in zip(items, lines):
+        if item.product.track_serials:
+            serial_svc.sell(business=business, branch=branch, sale_item=item, serials=l["serials"])
     cost_total = ZERO
     for item in items:
         moves = move_stock(branch=branch, product=item.product, quantity=-item.base_quantity, kind="sale",
@@ -194,9 +228,10 @@ def checkout(*, business, branch, user, data, request=None):
             amount -= used
             cash_left_for_change -= used
         if amount > 0:
-            Payment.objects.create(business=business, sale=sale, customer=customer, branch=branch, shift=sale.shift,
-                                   kind="sale", method=p["method"], amount=amount, reference=p.get("reference", ""),
-                                   phone=p.get("phone", ""), received_by=user, created_at=now)
+            payment = Payment.objects.create(business=business, sale=sale, customer=customer, branch=branch, shift=sale.shift,
+                                             kind="sale", method=p["method"], amount=amount, reference=p.get("reference", ""),
+                                             phone=p.get("phone", ""), received_by=user, created_at=now)
+            link_mpesa_payment(payment, user)
 
     if customer is not None:
         customer.balance += balance
@@ -205,6 +240,9 @@ def checkout(*, business, branch, user, data, request=None):
         customer.save(update_fields=["balance", "loyalty_points"])
 
     AuditLog.log(business, user, "sale.completed", sale, request, total=total, credit=balance)
+    etims_queue(sale)
+    broadcast(business.pk, "sale", branch=branch.pk, total=str(total), number=sale.number,
+              products=[i.product_id for i in items])
     return sale
 
 
@@ -283,6 +321,10 @@ def process_return(*, sale, user, items, refund_method, reason, request=None):
         if not row.get("restock", True):
             move_stock(branch=sale.branch, product=item.product, quantity=-base_qty, kind="damaged", user=user,
                        reference=ret.number, unit_cost=unit_cost, note=f"Returned damaged: {reason}", allow_negative=True)
+        if item.product.track_serials:
+            ret_serials = serial_svc.clean(row.get("serials"))
+            serial_svc.expect_count(item.product, base_qty, ret_serials, what="returned")
+            serial_svc.return_(sale_item=item, serials=ret_serials, restock=row.get("restock", True))
         item.returned_quantity += qty
         item.save(update_fields=["returned_quantity"])
         SaleReturnItem.objects.create(business=sale.business, sale_return=ret, sale_item=item, quantity=qty,
@@ -306,6 +348,7 @@ def process_return(*, sale, user, items, refund_method, reason, request=None):
     ret.refund_amount = total
     ret.save(update_fields=["refund_amount"])
     AuditLog.log(sale.business, user, "sale.returned", sale, request, amount=total, return_number=ret.number)
+    etims_queue(sale, ret)
     return ret
 
 
@@ -317,8 +360,11 @@ def receive_debt_payment(*, customer, branch, user, amount, method, reference=""
     amount = money(amount)
     if amount <= 0:
         raise ValidationError({"amount": "Amount must be positive."})
-    if method == "mpesa" and not reference:
-        raise ValidationError({"reference": "Enter the M-Pesa transaction code."})
+    if method == "mpesa":
+        if not reference:
+            raise ValidationError({"reference": "Enter the M-Pesa transaction code."})
+        reference = reference.strip().upper()
+        check_mpesa_code(customer.business, reference, amount)
     customer = Customer.objects.select_for_update().get(pk=customer.pk)
     shift = open_shift_for(user, branch)
     remaining = amount
@@ -337,6 +383,9 @@ def receive_debt_payment(*, customer, branch, user, amount, method, reference=""
     if remaining > 0:  # advance payment / overpayment held on account
         Payment.objects.create(business=customer.business, customer=customer, branch=branch, shift=shift,
                                kind="debt", method=method, amount=remaining, reference=reference, received_by=user)
+    first = Payment.objects.filter(customer=customer, kind="debt", reference=reference, method=method).order_by("-id").first()
+    if first is not None:
+        link_mpesa_payment(first, user)
     customer.balance -= amount
     customer.save(update_fields=["balance"])
     AuditLog.log(customer.business, user, "customer.payment", customer, request, amount=amount, method=method)

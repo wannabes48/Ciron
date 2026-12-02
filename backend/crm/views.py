@@ -29,6 +29,23 @@ def statement_rows(entries):
     return rows
 
 
+def customer_statement(c):
+    """Running-balance statement for a customer: sales (debit), payments and returns (credit)."""
+    entries = []
+    for s in c.sales.filter(status="completed"):
+        entries.append((s.completed_at, s.number, f"Sale ({s.get_sale_type_display()})", s.total, Decimal("0")))
+    for p in Payment.objects.filter(customer=c).select_related("sale"):
+        if p.kind == "refund":
+            continue  # refunds to customer are offset by the return credit below
+        entries.append((p.created_at, p.reference or (p.sale.number if p.sale_id else ""),
+                        f"Payment – {p.get_method_display()}", Decimal("0"), p.amount))
+    for s in c.sales.filter(status="completed", refunded_total__gt=0):
+        for r in s.returns.all():
+            cash_refunds = sum((-p.amount for p in s.payments.filter(kind="refund", reference=r.number)), Decimal("0"))
+            entries.append((r.created_at, r.number, f"Return on {s.number}", cash_refunds, r.refund_amount))
+    return statement_rows(entries)
+
+
 class CustomerViewSet(TenantViewSet):
     queryset = Customer.objects.all()
     serializer_class = CustomerSerializer
@@ -60,20 +77,8 @@ class CustomerViewSet(TenantViewSet):
     @action(detail=True)
     def statement(self, request, pk=None):
         c = self.get_object()
-        entries = []
-        for s in c.sales.filter(status="completed"):
-            entries.append((s.completed_at, s.number, f"Sale ({s.get_sale_type_display()})", s.total, Decimal("0")))
-        for p in Payment.objects.filter(customer=c):
-            if p.kind == "refund":
-                continue  # refunds to customer are offset by the return credit below
-            entries.append((p.created_at, p.reference or (p.sale.number if p.sale_id else ""),
-                            f"Payment – {p.get_method_display()}", Decimal("0"), p.amount))
-        for s in c.sales.filter(status="completed", refunded_total__gt=0):
-            for r in s.returns.all():
-                cash_refunds = sum((-p.amount for p in s.payments.filter(kind="refund", reference=r.number)), Decimal("0"))
-                entries.append((r.created_at, r.number, f"Return on {s.number}", cash_refunds, r.refund_amount))
         return Response({"customer": CustomerSerializer(c, context={"request": request}).data,
-                         "rows": statement_rows(entries)})
+                         "rows": customer_statement(c)})
 
     @action(detail=True)
     def history(self, request, pk=None):

@@ -33,6 +33,9 @@ ALL_PERMISSIONS = {
     "branches.manage": "Manage branches",
     "settings.manage": "Change business settings",
     "audit.view": "View audit and activity logs",
+    "orders.view": "View wholesale sales orders and deliveries",
+    "orders.manage": "Create and confirm sales orders",
+    "orders.dispatch": "Dispatch deliveries against sales orders",
 }
 
 _ALL = set(ALL_PERMISSIONS)
@@ -44,16 +47,16 @@ ROLE_PERMISSIONS = {
     "cashier": {"pos.sell", "sales.view", "products.view", "customers.view", "stock.view"},
     "storekeeper": {
         "products.view", "products.manage", "stock.view", "stock.manage",
-        "suppliers.view", "purchases.view", "purchases.manage",
+        "suppliers.view", "purchases.view", "purchases.manage", "orders.view", "orders.dispatch",
     },
     "accountant": {
         "dashboard.view", "sales.view", "payments.manage", "expenses.view", "expenses.manage",
         "expenses.approve", "reports.view", "customers.view", "suppliers.view", "purchases.view",
-        "stock.view", "products.view", "audit.view",
+        "stock.view", "products.view", "audit.view", "orders.view",
     },
     "salesperson": {
         "pos.sell", "sales.view", "sales.credit", "products.view", "customers.view",
-        "customers.manage", "stock.view",
+        "customers.manage", "stock.view", "orders.view", "orders.manage",
     },
 }
 

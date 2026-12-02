@@ -58,9 +58,14 @@ class Sale(TenantModel):
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
     completed_at = models.DateTimeField(null=True, blank=True, db_index=True)
     voided_reason = models.CharField(max_length=255, blank=True)
+    client_id = models.CharField(max_length=40, blank=True, db_index=True,
+                                 help_text="Set by the till; makes a re-sent (offline) sale idempotent")
+    offline_at = models.DateTimeField(null=True, blank=True, help_text="When the sale was rung up on an offline till")
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [models.UniqueConstraint(fields=["business", "client_id"], condition=~models.Q(client_id=""),
+                                               name="uniq_sale_client_id")]
 
     def __str__(self):
         return self.number

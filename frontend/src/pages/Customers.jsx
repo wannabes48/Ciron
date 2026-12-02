@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { FileDown, MessageSquare, Plus, Trash2 } from "lucide-react";
 import ProductPicker from "../components/ProductPicker";
 import Statement from "../components/Statement";
 import { Alert, Badge, Button, Card, Checkbox, Field, Input, Modal, PageHeader, Pager, Select, StatusBadge, Table, Tabs, Textarea, toast, useApi } from "../components/ui";
-import { api } from "../lib/api";
+import { api, download } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { date, money } from "../lib/format";
 
@@ -116,8 +116,20 @@ function CustomerDetail({ customer, onClose, onEdit }) {
     } catch (err) { toast(err.message, "red"); } finally { setBusy(false); }
   };
 
+  const remind = async () => {
+    setBusy("remind");
+    try {
+      const m = await api("/messages/remind_customer/", { method: "POST", body: { customer: c.id } });
+      toast(m.status === "sent" ? `Reminder sent to ${m.to}` : `Reminder not sent: ${m.error}`, m.status === "sent" ? undefined : "red");
+    } catch (err) { toast(err.message, "red"); } finally { setBusy(false); }
+  };
+
   return (
-    <Modal open onClose={onClose} title={c.name} size="lg" footer={can("customers.manage") && <Button variant="secondary" onClick={onEdit}>Edit details</Button>}>
+    <Modal open onClose={onClose} title={c.name} size="lg" footer={<>
+      <Button variant="secondary" className="mr-auto" onClick={() => download(`/documents/statement/${c.id}/`, {}, `statement_${c.name.replace(/\s+/g, "_")}.pdf`)}><FileDown className="h-4 w-4" />Statement PDF</Button>
+      {Number(c.balance) > 0 && c.phone && <Button variant="secondary" loading={busy === "remind"} onClick={remind}><MessageSquare className="h-4 w-4" />SMS reminder</Button>}
+      {can("customers.manage") && <Button variant="secondary" onClick={onEdit}>Edit details</Button>}
+    </>}>
       <div className="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
         {[["Balance owed", money(c.balance), Number(c.balance) > 0 && "text-rose-600"], ["Available credit", money(c.available_credit)], ["Overdue", money(c.overdue_amount), Number(c.overdue_amount) > 0 && "text-rose-600"], ["Loyalty points", c.loyalty_points]].map(([l, v, cls]) => (
           <div key={l} className="rounded-lg bg-slate-50 p-3"><div className="text-xs text-slate-500">{l}</div><div className={`text-lg font-semibold ${cls || ""}`}>{v}</div></div>
@@ -128,7 +140,7 @@ function CustomerDetail({ customer, onClose, onEdit }) {
           <Field label="Receive payment (KSh)"><Input type="number" value={pay.amount} onChange={(e) => setPay({ ...pay, amount: e.target.value })} className="w-36" /></Field>
           <Field label="Method"><Select value={pay.method} onChange={(e) => setPay({ ...pay, method: e.target.value })} options={[{ value: "cash", label: "Cash" }, { value: "mpesa", label: "M-Pesa" }, { value: "bank", label: "Bank" }, { value: "cheque", label: "Cheque" }, { value: "card", label: "Card" }]} /></Field>
           <Field label="Reference"><Input value={pay.reference} onChange={(e) => setPay({ ...pay, reference: e.target.value.toUpperCase() })} className="w-40" /></Field>
-          <Button onClick={receive} loading={busy} disabled={!pay.amount}>Record payment</Button>
+          <Button onClick={receive} loading={busy === true} disabled={!pay.amount}>Record payment</Button>
           <span className="text-xs text-slate-400">Applied to oldest unpaid sales first.</span>
         </div>
       )}

@@ -32,6 +32,9 @@ def session_payload(user, request):
 
     refresh = RefreshToken.for_user(user)
     business = user.business
+    if business is None:  # platform administrator
+        return {"access": str(refresh.access_token), "refresh": str(refresh), "platform": True,
+                "user": UserSerializer(user, context={"request": request}).data, "business": None, "branches": []}
     branches = Branch.objects.filter(business=business, is_active=True)
     if user.role not in ("owner", "manager") and user.branches.exists():
         branches = branches.filter(pk__in=user.branches.values("pk"))
@@ -73,7 +76,14 @@ class LoginView(APIView):
         s.is_valid(raise_exception=True)
         business = request.tenant_slug or s.validated_data.get("business") or None
         if not business:
-            raise ValidationError({"business": "Enter your shop's Ciron address."})
+            # No shop address: only Ciron's own platform administrators sign in this way.
+            user = authenticate(request, business=None, username=s.validated_data["username"],
+                                password=s.validated_data["password"])
+            if user is None or not (user.is_superuser or user.role == "super_admin"):
+                raise ValidationError({"business": "Enter your shop's Ciron address."})
+            user.last_login = timezone.now()
+            user.save(update_fields=["last_login"])
+            return Response(session_payload(user, request))
         user = authenticate(request, business=business.lower(), username=s.validated_data["username"],
                             password=s.validated_data["password"])
         ip, agent = _client(request)
@@ -101,9 +111,11 @@ class LogoutView(APIView):
 
 
 class MeView(APIView):
-    permission_classes = [HasPermissionCode]
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        if request.user.business_id is None:
+            return Response(session_payload(request.user, request))
         resolve_tenant(request)
         return Response(session_payload(request.user, request))
 
@@ -127,6 +139,8 @@ class UserViewSet(TenantViewSet):
     filterset_fields = ["role", "is_active"]
 
     def perform_create(self, serializer):
+        from billing.services import check_limit
+        check_limit(self.request.business, "users")
         user = serializer.save(business=self.request.business)
         AuditLog.log(self.request.business, self.request.user, "user.created", user, self.request, role=user.role)
 

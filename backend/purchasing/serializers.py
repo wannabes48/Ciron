@@ -1,4 +1,5 @@
 from django.db import transaction
+from django.utils import timezone
 from rest_framework import serializers
 
 from catalog.models import Product, ProductUnit
@@ -15,11 +16,13 @@ class PurchaseOrderItemSerializer(serializers.ModelSerializer):
     unit_name = serializers.SerializerMethodField()
     line_total = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
     pending_quantity = serializers.SerializerMethodField()
+    track_serials = serializers.BooleanField(source="product.track_serials", read_only=True)
+    track_batches = serializers.BooleanField(source="product.track_batches", read_only=True)
 
     class Meta:
         model = PurchaseOrderItem
         fields = ["id", "product", "product_name", "unit", "unit_name", "quantity", "unit_cost", "received_quantity",
-                  "returned_quantity", "pending_quantity", "line_total"]
+                  "returned_quantity", "pending_quantity", "line_total", "track_serials", "track_batches", "factor"]
         read_only_fields = ["received_quantity", "returned_quantity"]
 
     def get_unit_name(self, obj):
@@ -41,14 +44,19 @@ class PurchaseOrderSerializer(TenantModelSerializer):
     supplier_name = serializers.CharField(source="supplier.name", read_only=True)
     branch_name = serializers.CharField(source="branch.name", read_only=True)
     balance = serializers.DecimalField(max_digits=14, decimal_places=2, read_only=True)
+    is_overdue = serializers.SerializerMethodField()
+
+    def get_is_overdue(self, obj):
+        return bool(obj.expected_date and obj.status in ("ordered", "partial") and obj.expected_date < timezone.localdate())
 
     class Meta:
         model = PurchaseOrder
         fields = ["id", "number", "supplier", "supplier_name", "branch", "branch_name", "status", "expected_date",
                   "supplier_invoice_number", "additional_costs", "total_ordered", "total_received", "amount_paid",
-                  "returned_total", "balance", "notes", "items", "created_by", "created_at", "submitted_at"]
+                  "returned_total", "balance", "notes", "items", "created_by", "created_at", "submitted_at",
+                  "closed_reason", "is_overdue"]
         read_only_fields = ["number", "status", "total_ordered", "total_received", "amount_paid", "returned_total",
-                            "created_by", "submitted_at", "additional_costs"]
+                            "created_by", "submitted_at", "additional_costs", "closed_reason"]
         extra_kwargs = {"branch": {"required": False}}
 
     @transaction.atomic
@@ -84,6 +92,8 @@ class PurchaseOrderSerializer(TenantModelSerializer):
 class ReceiveLineSerializer(serializers.Serializer):
     item = TenantPKField(queryset=PurchaseOrderItem.objects.all())
     quantity = serializers.DecimalField(max_digits=14, decimal_places=3)
+    unit_cost = serializers.DecimalField(max_digits=14, decimal_places=2, required=False, allow_null=True)
+    serials = serializers.ListField(child=serializers.CharField(max_length=100), required=False, default=list)
     batch_number = serializers.CharField(required=False, allow_blank=True, default="")
     expiry_date = serializers.DateField(required=False, allow_null=True)
 
@@ -92,6 +102,11 @@ class ReceiveSerializer(serializers.Serializer):
     lines = ReceiveLineSerializer(many=True)
     supplier_invoice_number = serializers.CharField(required=False, allow_blank=True, default="")
     additional_costs = serializers.DecimalField(max_digits=14, decimal_places=2, required=False, default=0)
+    supplier_invoice_date = serializers.DateField(required=False, allow_null=True)
+    note = serializers.CharField(required=False, allow_blank=True, default="", max_length=255)
+    payment_amount = serializers.DecimalField(max_digits=14, decimal_places=2, required=False, default=0)
+    payment_method = serializers.ChoiceField(choices=["cash", "mpesa", "bank", "cheque", "card"], required=False, default="cash")
+    payment_reference = serializers.CharField(required=False, allow_blank=True, default="")
 
 
 class ReturnLineSerializer(serializers.Serializer):
@@ -104,9 +119,25 @@ class PurchaseReturnSerializer(serializers.Serializer):
     reason = serializers.CharField(max_length=255)
 
 
+class GoodsReceiptItemSerializer(serializers.Serializer):
+    product_name = serializers.CharField(source="order_item.product.name")
+    unit_name = serializers.SerializerMethodField()
+    quantity = serializers.DecimalField(max_digits=14, decimal_places=3)
+    unit_cost = serializers.DecimalField(max_digits=14, decimal_places=2)
+    ordered_cost = serializers.DecimalField(source="order_item.unit_cost", max_digits=14, decimal_places=2)
+    batch_number = serializers.CharField()
+    expiry_date = serializers.DateField()
+
+    def get_unit_name(self, obj):
+        i = obj.order_item
+        return i.unit.name if i.unit_id else i.product.unit.abbreviation
+
+
 class GoodsReceiptSerializer(serializers.ModelSerializer):
     received_by_name = serializers.CharField(source="received_by.__str__", read_only=True)
+    items = GoodsReceiptItemSerializer(many=True, read_only=True)
 
     class Meta:
         model = GoodsReceipt
-        fields = ["id", "number", "supplier_invoice_number", "additional_costs", "total", "received_by_name", "created_at"]
+        fields = ["id", "number", "supplier_invoice_number", "supplier_invoice_date", "additional_costs", "total", "note",
+                  "received_by_name", "created_at", "items"]

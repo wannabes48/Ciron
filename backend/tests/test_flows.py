@@ -240,6 +240,36 @@ class PurchasingTests(Base):
         self.assertEqual(r.status_code, 200, r.data)
         self.assertEqual(self.stock(p["id"]), D("36"))
 
+    def test_invoice_price_pay_on_receipt_close_short_and_summary(self):
+        p = self.product(cost_price="100", opening_stock="0")
+        sup = Supplier.objects.create(business_id=self.business_id, name="Kapa")
+        po = self.c.post("/api/purchase-orders/", {"supplier": sup.pk, "expected_date": "2020-01-01", "items": [
+            {"product": p["id"], "quantity": "10", "unit_cost": "100"}]}, format="json").data
+        self.c.post(f"/api/purchase-orders/{po['id']}/submit/")
+        s = self.c.get("/api/purchase-orders/summary/").data
+        self.assertEqual((s["ordered"], s["overdue"], s["pending_value"]), (1, 1, D("1000.00")))
+        self.assertTrue(self.c.get(f"/api/purchase-orders/{po['id']}/").data["is_overdue"])
+        # Supplier invoices 6 at 110 (price went up); pay 300 on delivery by M-Pesa.
+        r = self.c.post(f"/api/purchase-orders/{po['id']}/receive/", {
+            "lines": [{"item": po["items"][0]["id"], "quantity": "6", "unit_cost": "110"}],
+            "supplier_invoice_number": "K-9", "supplier_invoice_date": "2026-11-20",
+            "payment_amount": "300", "payment_method": "mpesa", "payment_reference": "SKL1"}, format="json")
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual(r.data["receipt"]["total"], D("660.00"))
+        self.assertEqual(r.data["receipt"]["items"][0]["unit_cost"], D("110.00"))
+        self.assertEqual(r.data["order"]["amount_paid"], D("300.00"))
+        self.assertEqual(Supplier.objects.get(pk=sup.pk).balance, D("360.00"))
+        self.assertEqual(Product.objects.get(pk=p["id"]).cost_price, D("110.00"))
+        # The rest will never come.
+        self.assertEqual(self.c.post(f"/api/purchase-orders/{po['id']}/close/", {}, format="json").status_code, 400)
+        r = self.c.post(f"/api/purchase-orders/{po['id']}/close/", {"reason": "Out of stock at supplier"}, format="json")
+        self.assertEqual(r.data["status"], "closed")
+        r = self.c.post(f"/api/purchase-orders/{po['id']}/receive/", {
+            "lines": [{"item": po["items"][0]["id"], "quantity": "1"}]}, format="json")
+        self.assertEqual(r.status_code, 400)
+        s = self.c.get("/api/purchase-orders/summary/").data
+        self.assertEqual((s["ordered"], s["partial"], s["overdue"], s["unpaid"]), (0, 0, 0, D("360.00")))
+
 
 class InventoryAndReportsTests(Base):
     def test_adjustment_approval_and_batches_fefo(self):

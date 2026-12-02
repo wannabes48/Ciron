@@ -27,7 +27,7 @@ class ExpenseSerializer(TenantModelSerializer):
     class Meta:
         model = Expense
         fields = "__all__"
-        read_only_fields = ["status", "recorded_by", "approved_by", "created_at"]
+        read_only_fields = ["status", "recorded_by", "approved_by", "created_at", "next_due", "recurring_parent"]
         extra_kwargs = {"branch": {"required": False}}
 
     def validate_amount(self, v):
@@ -54,6 +54,8 @@ class ExpenseViewSet(TenantViewSet):
     search_fields = ["description", "reference"]
 
     def perform_create(self, serializer):
+        from billing.services import require_feature
+        require_feature(self.request, "expenses")
         approved = self.request.user.has_code("expenses.approve")
         expense = serializer.save(business=self.request.business,
                                   branch=serializer.validated_data.get("branch") or self.request.branch,

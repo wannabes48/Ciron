@@ -18,7 +18,7 @@ export default function Statement({ party, rows, kind = "customer" }) {
         </div>
         <table className="w-full text-sm">
           <thead>
-            <tr className="border-b text-left text-xs uppercase text-slate-500">
+            <tr className="border-b text-left text-sm text-slate-600">
               <th className="py-1.5">Date</th><th>Reference</th><th>Description</th>
               <th className="text-right">{kind === "customer" ? "Charged" : "Paid / returned"}</th>
               <th className="text-right">{kind === "customer" ? "Paid / credited" : "Goods received"}</th>

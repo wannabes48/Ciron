@@ -14,3 +14,9 @@ frontend/dist/
 Thumbs.db
 .vscode/
 .idea/
+
+# deployment
+deploy/backups/
+deploy/certbot-www/
+.wrangler/
+frontend/.wrangler/

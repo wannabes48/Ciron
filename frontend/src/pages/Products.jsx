@@ -8,7 +8,7 @@ import { money, qty } from "../lib/format";
 const EMPTY = {
   name: "", description: "", sku: "", barcode: "", category: "", brand: "", unit: "", cost_price: "", retail_price: "",
   wholesale_price: "", min_price: "", wholesale_min_qty: "0", tax_type: "standard", reorder_level: "0", reorder_quantity: "0",
-  track_stock: true, track_batches: false, is_active: true, units: [], price_tiers: [], opening_stock: "", expiry_date: "", batch_number: "",
+  track_stock: true, track_batches: false, is_active: true, units: [], price_tiers: [], branch_prices: [], opening_stock: "", expiry_date: "", batch_number: "",
 };
 
 export default function Products() {
@@ -64,8 +64,8 @@ export default function Products() {
               <div><div className="font-medium">{r.name}</div><div className="text-xs text-slate-400">{r.sku} · {r.barcode}</div></div>
             </div>) },
           { key: "category_name", label: "Category", render: (r) => r.category_name || "—" },
-          { key: "retail_price", label: "Retail", align: "right", render: (r) => money(r.retail_price) },
-          { key: "wholesale_price", label: "Wholesale", align: "right", render: (r) => r.wholesale_price ? money(r.wholesale_price) : "—" },
+          { key: "retail_price", label: "Retail", align: "right", render: (r) => <BranchAwarePrice r={r} k="retail_price" /> },
+          { key: "wholesale_price", label: "Wholesale", align: "right", render: (r) => <BranchAwarePrice r={r} k="wholesale_price" /> },
           { key: "cost_price", label: "Cost", align: "right", render: (r) => money(r.cost_price) },
           { key: "units", label: "Packs", render: (r) => r.units.map((u) => <Badge key={u.id} className="mr-1">{u.name}</Badge>) },
           { key: "stock", label: "Stock", align: "right", render: (r) => {
@@ -82,7 +82,54 @@ export default function Products() {
   );
 }
 
+// Shows the price at the branch you're working in; when it differs from the product's own price, the latter is shown below.
+function BranchAwarePrice({ r, k }) {
+  const own = r[k];
+  const here = r.branch_price ? r.branch_price[k] : own;
+  if (here == null || here === "") return "—";
+  if (!r.branch_price || Number(here) === Number(own)) return money(here);
+  return (
+    <div title="Price set for this branch">
+      <div className="font-medium text-brand-700">{money(here)}</div>
+      <div className="text-xs text-slate-400">usual {own == null ? "—" : money(own)}</div>
+    </div>
+  );
+}
+
+function BranchPrices({ f, setF, branches, unit }) {
+  const rows = f.branch_prices || [];
+  const rowFor = (id) => rows.find((r) => r.branch === id) || { branch: id, retail_price: "", wholesale_price: "", min_price: "" };
+  const update = (id, key, value) => {
+    const next = { ...rowFor(id), [key]: value };
+    setF({ ...f, branch_prices: [...rows.filter((r) => r.branch !== id), next] });
+  };
+  const val = (v) => (v == null ? "" : v);
+  return (
+    <fieldset>
+      <legend className="mb-1 text-sm font-semibold">Branch prices</legend>
+      <p className="mb-2 text-xs text-slate-500">
+        Only fill in a branch that sells at a different price per {unit}. Blank boxes use the prices above. Packs without their own price follow the branch price.
+      </p>
+      <div className="mb-1 grid grid-cols-12 gap-2 text-xs font-medium text-slate-500">
+        <div className="col-span-3">Branch</div><div className="col-span-3">Retail</div><div className="col-span-3">Wholesale</div><div className="col-span-3">Minimum</div>
+      </div>
+      {branches.map((b) => {
+        const r = rowFor(b.id);
+        return (
+          <div key={b.id} className="mb-2 grid grid-cols-12 items-center gap-2">
+            <div className="col-span-3 truncate text-sm">{b.name}</div>
+            <Input className="col-span-3" type="number" step="0.01" placeholder={f.retail_price || "—"} value={val(r.retail_price)} onChange={(e) => update(b.id, "retail_price", e.target.value)} />
+            <Input className="col-span-3" type="number" step="0.01" placeholder={f.wholesale_price || "—"} value={val(r.wholesale_price)} onChange={(e) => update(b.id, "wholesale_price", e.target.value)} />
+            <Input className="col-span-3" type="number" step="0.01" placeholder={f.min_price || "—"} value={val(r.min_price)} onChange={(e) => update(b.id, "min_price", e.target.value)} />
+          </div>
+        );
+      })}
+    </fieldset>
+  );
+}
+
 function ProductForm({ product, onClose, onSaved }) {
+  const { branches } = useAuth();
   const isNew = !product.id;
   const [f, setF] = useState(() => ({ ...EMPTY, ...product, category: product.category || "", brand: product.brand || "",
     wholesale_price: product.wholesale_price ?? "", min_price: product.min_price ?? "" }));
@@ -116,7 +163,10 @@ function ProductForm({ product, onClose, onSaved }) {
       ...f, category: nul(f.category), brand: nul(f.brand), wholesale_price: nul(f.wholesale_price), min_price: nul(f.min_price),
       units: f.units.map((u) => ({ ...u, retail_price: nul(u.retail_price), wholesale_price: nul(u.wholesale_price) })),
       price_tiers: f.price_tiers.map((t) => ({ ...t, unit_name: t.unit_name || null })),
+      branch_prices: (f.branch_prices || []).map((b) => ({ branch: b.branch, retail_price: nul(b.retail_price),
+        wholesale_price: nul(b.wholesale_price), min_price: nul(b.min_price) })),
     };
+    delete body.branch_price;
     delete body.image;
     if (!isNew) delete body.opening_stock;
     try {
@@ -183,6 +233,8 @@ function ProductForm({ product, onClose, onSaved }) {
             </Field>
           </div>
         </fieldset>
+
+        {branches.length > 1 && <BranchPrices f={f} setF={setF} branches={branches} unit={baseUnit?.abbreviation || "unit"} />}
 
         <fieldset>
           <legend className="mb-1 text-sm font-semibold">Packs & multiple units</legend>

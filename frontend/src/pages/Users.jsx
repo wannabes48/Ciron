@@ -10,6 +10,7 @@ export default function Users() {
   const { data, loading, reload } = useApi("/users/");
   const roles = useApi("/auth/roles/");
   const [editing, setEditing] = useState(null);
+  const { branches } = useAuth();
   return (
     <div className="mx-auto max-w-7xl">
       <PageHeader title="Employees" subtitle="Staff accounts, roles and access."
@@ -20,6 +21,10 @@ export default function Users() {
           <Table loading={loading} rows={data?.results} onRowClick={setEditing} columns={[
             { key: "full_name", label: "Name", render: (r) => <div><div className="font-medium">{r.full_name || r.username}</div><div className="text-xs text-slate-400">@{r.username}</div></div> },
             { key: "role_display", label: "Role", render: (r) => <Badge color="blue">{r.role_display}</Badge> },
+            { key: "branches", label: "Branches", render: (r) => {
+              if (["owner", "manager"].includes(r.role) || !r.branches?.length) return <span className="text-slate-400">All</span>;
+              return r.branches.map((id) => branches.find((b) => b.id === id)?.name).filter(Boolean).join(", ");
+            } },
             { key: "phone", label: "Phone" },
             { key: "last_login", label: "Last login", render: (r) => dateTime(r.last_login) },
             { key: "is_active", label: "Status", render: (r) => r.is_active ? <Badge color="green">active</Badge> : <Badge color="red">suspended</Badge> },
@@ -69,6 +74,27 @@ function UserForm({ user, roles, onClose, onSaved }) {
         <Field label="Default branch"><Select value={f.default_branch || ""} onChange={set("default_branch")} placeholder="—" options={branches.map((b) => ({ value: b.id, label: b.name }))} /></Field>
         <Field label={f.id ? "New password (leave blank to keep)" : "Password"}><Input type="password" value={f.password} onChange={set("password")} /></Field>
         <div className="flex items-end"><Checkbox label="Account active" checked={f.is_active} onChange={set("is_active")} /></div>
+        {branches.length > 1 && (
+          <div className="sm:col-span-2">
+            <div className="mb-1 text-sm font-medium">Works at</div>
+            <p className="mb-2 text-xs text-slate-500">
+              {["owner", "manager"].includes(f.role)
+                ? "Owners and managers can work in and report on every branch."
+                : "Tick the branches this employee may sell in and see reports for. Leave all unticked for every branch."}
+            </p>
+            <div className="flex flex-wrap gap-x-5 gap-y-1.5">
+              {branches.map((b) => {
+                const on = (f.branches || []).includes(b.id);
+                return <Checkbox key={b.id} label={b.name} checked={on} onChange={() => {
+                  const next = on ? f.branches.filter((id) => id !== b.id) : [...(f.branches || []), b.id];
+                  // keep the default branch inside the assigned ones
+                  const keepDefault = !next.length || next.includes(Number(f.default_branch));
+                  setF({ ...f, branches: next, default_branch: keepDefault ? f.default_branch : next[0] });
+                }} />;
+              })}
+            </div>
+          </div>
+        )}
       </div>
       <h4 className="mb-2 mt-5 text-sm font-semibold">Permissions <span className="font-normal text-slate-400">— defaults come from the role; tick/untick to customise</span></h4>
       <div className="grid gap-x-4 gap-y-1.5 sm:grid-cols-2">

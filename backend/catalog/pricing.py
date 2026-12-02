@@ -8,6 +8,9 @@ Precedence (first match wins):
      cashier chose wholesale mode) or the base-unit quantity reaches wholesale_min_qty.
   4. Retail price.
 
+Retail, wholesale and minimum prices come from the selling branch's BranchPrice when it sets
+them, else from the product.
+
 Prices for alternative units (carton, dozen...) come from ProductUnit; if a unit has no
 explicit price, it is derived as base price x factor.
 """
@@ -31,24 +34,49 @@ def money(value) -> Decimal:
     return Decimal(value).quantize(CENT, rounding=ROUND_HALF_UP)
 
 
-def _unit_price(product, unit, kind):
+@dataclass
+class BasePrices:
+    retail_price: Decimal
+    wholesale_price: Decimal | None
+    min_price: Decimal | None
+    from_branch: bool
+
+
+def branch_prices(product, branch) -> BasePrices:
+    """The product's base-unit prices at a branch. Iterates product.branch_prices so a prefetch is used."""
+    bp = None
+    if branch is not None:
+        branch_id = getattr(branch, "pk", branch)
+        bp = next((x for x in product.branch_prices.all() if x.branch_id == branch_id), None)
+    if bp is None:
+        return BasePrices(product.retail_price, product.wholesale_price, product.min_price, False)
+    return BasePrices(
+        bp.retail_price if bp.retail_price is not None else product.retail_price,
+        bp.wholesale_price if bp.wholesale_price is not None else product.wholesale_price,
+        bp.min_price if bp.min_price is not None else product.min_price,
+        True,
+    )
+
+
+def _unit_price(prices, unit, kind):
     factor = unit.factor if unit else Decimal("1")
     if kind == "wholesale":
         if unit and unit.wholesale_price is not None:
             return unit.wholesale_price
-        if product.wholesale_price is not None:
-            return money(product.wholesale_price * factor)
+        if prices.wholesale_price is not None:
+            return money(prices.wholesale_price * factor)
         kind = "retail"
     if unit and unit.retail_price is not None:
         return unit.retail_price
-    return money(product.retail_price * factor)
+    return money(prices.retail_price * factor)
 
 
-def quote_price(product, quantity, unit=None, customer=None, sale_type="retail") -> PriceQuote:
+def quote_price(product, quantity, unit=None, customer=None, sale_type="retail", branch=None) -> PriceQuote:
     quantity = Decimal(quantity)
     factor = unit.factor if unit else Decimal("1")
     base_qty = quantity * factor
-    min_unit_price = money(product.min_price * factor) if product.min_price is not None else None
+    prices = branch_prices(product, branch)
+    min_unit_price = money(prices.min_price * factor) if prices.min_price is not None else None
     category = getattr(customer, "category", None) or "retail"
 
     if customer is not None:
@@ -74,11 +102,11 @@ def quote_price(product, quantity, unit=None, customer=None, sale_type="retail")
         or category in WHOLESALE_CATEGORIES
         or (product.wholesale_min_qty and base_qty >= product.wholesale_min_qty)
     )
-    has_wholesale_price = product.wholesale_price is not None or (unit is not None and unit.wholesale_price is not None)
+    has_wholesale_price = prices.wholesale_price is not None or (unit is not None and unit.wholesale_price is not None)
     if is_wholesale and has_wholesale_price:
-        return PriceQuote(_unit_price(product, unit, "wholesale"), "wholesale", base_qty, min_unit_price, factor)
+        return PriceQuote(_unit_price(prices, unit, "wholesale"), "wholesale", base_qty, min_unit_price, factor)
 
-    return PriceQuote(_unit_price(product, unit, "retail"), "retail", base_qty, min_unit_price, factor)
+    return PriceQuote(_unit_price(prices, unit, "retail"), "retail", base_qty, min_unit_price, factor)
 
 
 def split_tax(amount, rate, inclusive):

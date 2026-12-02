@@ -16,30 +16,45 @@ ZERO = Decimal("0")
 
 
 @transaction.atomic
-def receive_goods(*, order, user, lines, supplier_invoice_number="", additional_costs=ZERO, request=None):
-    """lines: [{"item": PurchaseOrderItem, "quantity": Decimal, "batch_number": str, "expiry_date": date}]
+def receive_goods(*, order, user, lines, supplier_invoice_number="", additional_costs=ZERO, request=None,
+                  supplier_invoice_date=None, note="", payment=None):
+    """lines: [{"item": PurchaseOrderItem, "quantity": Decimal, "unit_cost"?: Decimal, "batch_number": str,
+    "expiry_date": date}]
 
-    Supports partial receiving. Additional costs (transport...) are spread over the received
-    lines in proportion to value, so product cost reflects landed cost.
+    Supports partial receiving. A line may carry "unit_cost" when the supplier's invoice price differs from
+    the order. Additional costs (transport...) are spread over the received lines in proportion to value,
+    so product cost reflects landed cost. `payment` ({amount, method, reference}) records a supplier
+    payment against the order in the same transaction.
     """
     order = PurchaseOrder.objects.select_for_update().get(pk=order.pk)
-    if order.status in ("received", "cancelled"):
+    if order.status in ("received", "closed", "cancelled"):
         raise ValidationError(f"Purchase order is {order.get_status_display().lower()}.")
     lines = [l for l in lines if Decimal(l["quantity"]) > 0]
     if not lines:
         raise ValidationError({"lines": "Enter at least one received quantity."})
 
     additional_costs = money(additional_costs or ZERO)
-    goods_value = sum((Decimal(l["quantity"]) * l["item"].unit_cost for l in lines), ZERO)
+    for l in lines:
+        cost = l.get("unit_cost")
+        l["cost"] = Decimal(cost) if cost not in (None, "") else l["item"].unit_cost
+        if l["cost"] < 0:
+            raise ValidationError({"lines": "Cost cannot be negative."})
+    goods_value = sum((Decimal(l["quantity"]) * l["cost"] for l in lines), ZERO)
     receipt = GoodsReceipt.objects.create(business=order.business, number=Counter.next(order.business, "GRN"),
                                           order=order, supplier_invoice_number=supplier_invoice_number,
+                                          supplier_invoice_date=supplier_invoice_date, note=note,
                                           additional_costs=additional_costs, received_by=user)
     for l in lines:
         item = PurchaseOrderItem.objects.select_for_update().get(pk=l["item"].pk, order=order)
         qty = Decimal(l["quantity"])
-        line_value = qty * item.unit_cost
+        line_value = qty * l["cost"]
         extra = (additional_costs * line_value / goods_value) if goods_value else ZERO
         base_qty = qty * item.factor
+        if item.product.track_serials:
+            from inventory import serials as serial_svc
+            sn = serial_svc.clean(l.get("serials"))
+            serial_svc.expect_count(item.product, base_qty, sn, what="received")
+            serial_svc.receive(business=order.business, branch=order.branch, product=item.product, serials=sn)
         landed_unit_cost = (line_value + extra) / base_qty
         update_average_cost(item.product, base_qty, landed_unit_cost)
         move_stock(branch=order.branch, product=item.product, quantity=base_qty, kind="purchase", user=user,
@@ -48,9 +63,10 @@ def receive_goods(*, order, user, lines, supplier_invoice_number="", additional_
         item.received_quantity += qty
         item.save(update_fields=["received_quantity"])
         GoodsReceiptItem.objects.create(business=order.business, receipt=receipt, order_item=item, quantity=qty,
-                                        batch_number=l.get("batch_number", ""), expiry_date=l.get("expiry_date"))
+                                        unit_cost=l["cost"], batch_number=l.get("batch_number", ""),
+                                        expiry_date=l.get("expiry_date"))
         SupplierProduct.objects.update_or_create(business=order.business, supplier=order.supplier, product=item.product,
-                                                 defaults={"last_cost": money(item.unit_cost / item.factor)})
+                                                 defaults={"last_cost": money(l["cost"] / item.factor)})
 
     receipt_total = money(goods_value + additional_costs)
     receipt.total = receipt_total
@@ -64,7 +80,24 @@ def receive_goods(*, order, user, lines, supplier_invoice_number="", additional_
     order.save()
     Supplier.objects.filter(pk=order.supplier_id).update(balance=F("balance") + receipt_total)
     AuditLog.log(order.business, user, "purchase.received", order, request, receipt=receipt.number, total=receipt_total)
+    if payment and Decimal(str(payment.get("amount") or 0)) > 0:
+        pay_supplier(supplier=order.supplier, user=user, amount=payment["amount"], method=payment.get("method") or "cash",
+                     reference=payment.get("reference", ""), order=order, note=f"Paid on receipt {receipt.number}",
+                     request=request)
     return receipt
+
+
+@transaction.atomic
+def close_order(order, user, reason, request=None):
+    """The supplier will not deliver the rest: stop expecting it. What was received stays."""
+    order = PurchaseOrder.objects.select_for_update().get(pk=order.pk)
+    if order.status != "partial":
+        raise ValidationError("Only partly received orders can be closed. Cancel an order with nothing received.")
+    order.status = "closed"
+    order.closed_reason = reason
+    order.save(update_fields=["status", "closed_reason"])
+    AuditLog.log(order.business, user, "purchase.closed", order, request, reason=reason)
+    return order
 
 
 @transaction.atomic

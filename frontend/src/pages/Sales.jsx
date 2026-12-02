@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { Printer, RotateCcw, Ban } from "lucide-react";
+import { Ban, FileDown, Printer, RotateCcw } from "lucide-react";
 import Receipt from "../components/Receipt";
+import { ConvertQuotationButton } from "./Orders";
 import { Alert, Badge, Button, Card, Checkbox, Field, Input, Modal, PageHeader, Pager, Select, StatusBadge, Table, Tabs, toast, useApi } from "../components/ui";
-import { api } from "../lib/api";
+import { api, download } from "../lib/api";
 import { useAuth } from "../lib/auth";
 import { dateTime, money, num, qty, PAYMENT_LABELS } from "../lib/format";
 
@@ -11,10 +12,11 @@ export default function Sales() {
   return (
     <div className="mx-auto max-w-7xl">
       <PageHeader title="Sales" subtitle="Sales history, receipts, returns and payments." />
-      <Tabs value={tab} onChange={setTab} tabs={[{ value: "sales", label: "Sales" }, { value: "quotes", label: "Quotations & held" }, { value: "payments", label: "Payments" }, { value: "returns", label: "Returns" }]} />
+      <Tabs value={tab} onChange={setTab} tabs={[{ value: "sales", label: "Sales" }, { value: "quotes", label: "Quotations & held" }, { value: "payments", label: "Payments" }, { value: "mpesa", label: "M-Pesa" }, { value: "returns", label: "Returns" }]} />
       {tab === "sales" && <SalesList />}
       {tab === "quotes" && <SalesList statuses="quotation,held" />}
       {tab === "payments" && <Payments />}
+      {tab === "mpesa" && <MpesaLog />}
       {tab === "returns" && <Returns />}
     </div>
   );
@@ -83,6 +85,12 @@ function SaleDetail({ sale, onClose }) {
     <Modal open onClose={onClose} title={`Sale ${s.number}`} size="lg" footer={!mode && <>
       {can("sales.void") && s.status === "completed" && Number(s.refunded_total) === 0 && <Button variant="ghost" className="mr-auto text-rose-600" onClick={doVoid}><Ban className="h-4 w-4" />Void</Button>}
       {can("sales.refund") && s.status === "completed" && <Button variant="secondary" onClick={() => setMode("return")}><RotateCcw className="h-4 w-4" />Return / refund</Button>}
+      {can("orders.manage") && <ConvertQuotationButton sale={s} onDone={() => { onClose(); window.location.assign("/orders"); }} />}
+      {["completed", "quotation"].includes(s.status) && (
+        <Button variant="secondary" onClick={() => download(`/documents/${s.status === "quotation" ? "quotation" : "invoice"}/${s.id}/`, {}, `${s.number}.pdf`)}>
+          <FileDown className="h-4 w-4" />{s.status === "quotation" ? "Quotation PDF" : "Invoice PDF"}
+        </Button>
+      )}
       <Button onClick={() => setMode("receipt")}><Printer className="h-4 w-4" />Receipt</Button>
     </>}>
       {mode === "receipt" ? (
@@ -100,7 +108,7 @@ function SaleDetail({ sale, onClose }) {
           </div>
           <Alert>{error}</Alert>
           <table className="mt-2 w-full text-sm">
-            <thead><tr className="border-b text-left text-xs uppercase text-slate-500">
+            <thead><tr className="border-b text-left text-sm text-slate-600">
               <th className="py-1.5">Item</th><th className="text-right">Qty</th><th className="text-right">Price</th><th className="text-right">Disc.</th><th className="text-right">Total</th>
               {mode === "return" && <><th className="pl-3">Return</th><th>Restock</th></>}
             </tr></thead>
@@ -190,6 +198,36 @@ function Returns() {
         { key: "reason", label: "Reason" }, { key: "refund_method", label: "Refund via", render: (r) => PAYMENT_LABELS[r.refund_method] || "Account" },
         { key: "processed_by_name", label: "By" },
         { key: "refund_amount", label: "Amount", align: "right", render: (r) => money(r.refund_amount) },
+      ]} />
+      <Pager data={data} page={page} setPage={setPage} />
+    </Card>
+  );
+}
+
+function MpesaLog() {
+  const [filter, setFilter] = useState("");
+  const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const params = { page, search, ...(filter === "unclaimed" ? { unclaimed: 1 } : filter === "claimed" ? { claimed: 1 } : filter ? { status: filter } : {}) };
+  const { data, loading } = useApi("/mpesa/transactions/", params);
+  return (
+    <Card bodyClass="p-0">
+      <div className="flex flex-wrap gap-2 border-b border-slate-100 p-3">
+        <Select value={filter} onChange={(e) => { setFilter(e.target.value); setPage(1); }} className="max-w-[220px]" options={[
+          { value: "", label: "All M-Pesa records" }, { value: "unclaimed", label: "Received, not matched to a sale" },
+          { value: "claimed", label: "Matched to a sale or payment" }, { value: "pending", label: "Prompts waiting" },
+          { value: "failed", label: "Failed" }, { value: "cancelled", label: "Cancelled by customer" }]} />
+        <Input value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} placeholder="Code, phone or name" className="max-w-xs" />
+      </div>
+      <Table loading={loading} rows={data?.results} empty="No M-Pesa records yet. Set up M-Pesa in Settings to receive them automatically." columns={[
+        { key: "created_at", label: "Time", render: (r) => dateTime(r.transaction_time || r.created_at) },
+        { key: "receipt_number", label: "Code", render: (r) => <span className="font-mono">{r.receipt_number || "—"}</span> },
+        { key: "kind_display", label: "Type" },
+        { key: "payer", label: "From", render: (r) => r.payer_name || r.phone },
+        { key: "account_reference", label: "Account" },
+        { key: "status", label: "Status", render: (r) => <StatusBadge status={r.status} /> },
+        { key: "sale_number", label: "Matched to", render: (r) => r.claimed ? (r.sale_number || "debt payment") : r.status === "success" ? <Badge color="amber">not matched</Badge> : "—" },
+        { key: "amount", label: "Amount", align: "right", render: (r) => money(r.amount) },
       ]} />
       <Pager data={data} page={page} setPage={setPage} />
     </Card>

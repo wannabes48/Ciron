@@ -6,15 +6,14 @@ import { Alert, Button, Field, Input, Select } from "../components/ui";
 
 function Shell({ title, subtitle, children }) {
   return (
-    <div className="grid min-h-full place-items-center bg-gradient-to-br from-slate-900 via-slate-800 to-brand-900 p-4">
+    <div className="grid min-h-full place-items-center bg-slate-50 p-4">
       <div className="w-full max-w-md">
-        <div className="mb-6 flex items-center justify-center gap-2 text-white">
-          <div className="grid h-10 w-10 place-items-center rounded-xl bg-brand-500 text-lg font-bold">C</div>
-          <span className="text-2xl font-semibold tracking-tight">Ciron</span>
-        </div>
-        <div className="rounded-2xl bg-white p-6 shadow-xl">
-          <h1 className="text-lg font-semibold">{title}</h1>
-          <p className="mb-5 text-sm text-slate-500">{subtitle}</p>
+        <Link to="/" className="mb-6 flex justify-center" aria-label="Ciron home">
+          <img src="/brand/ciron-logo-horizontal.svg" alt="Ciron" className="h-9 w-auto" />
+        </Link>
+        <div className="rounded-2xl border border-slate-200 bg-white p-6 sm:p-8">
+          <h1 className="text-[22px] font-semibold leading-7 tracking-[-0.01em]">{title}</h1>
+          <p className="mb-6 mt-1 text-sm text-slate-600">{subtitle}</p>
           {children}
         </div>
       </div>
@@ -22,10 +21,10 @@ function Shell({ title, subtitle, children }) {
   );
 }
 
-export function Login() {
+export function Login({ platform = false }) {
   const { login } = useAuth();
   const nav = useNavigate();
-  const hostShop = subdomainFromHost();
+  const hostShop = platform ? null : subdomainFromHost();
   const [form, setForm] = useState({ business: hostShop || localStorage.getItem("ciron.lastShop") || "", username: "", password: "" });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -35,7 +34,7 @@ export function Login() {
     setBusy(true);
     setError("");
     try {
-      await login(form.business.trim().toLowerCase(), form.username, form.password);
+      await login(platform ? "" : form.business.trim().toLowerCase(), form.username, form.password);
       try {
         localStorage.setItem("ciron.lastShop", form.business.trim().toLowerCase());
       } catch {
@@ -50,12 +49,12 @@ export function Login() {
   };
 
   return (
-    <Shell title="Sign in" subtitle="Welcome back. Sign in to your shop.">
+    <Shell title={platform ? "Ciron staff sign in" : "Sign in"} subtitle={platform ? "Platform administrators only." : "Welcome back. Sign in to your shop."}>
       <form onSubmit={submit} className="space-y-4">
         <Alert>{error}</Alert>
-        {!hostShop && (
+        {!hostShop && !platform && (
           <Field label="Shop address">
-            <div className="flex items-center rounded-lg border border-slate-300 focus-within:border-brand-500">
+            <div className="flex min-h-11 items-center rounded-lg border border-slate-300 bg-white focus-within:border-brand-600 focus-within:ring-2 focus-within:ring-brand-500/30">
               <input
                 className="w-full rounded-l-lg px-3 py-2 text-sm outline-none"
                 value={form.business}
@@ -63,7 +62,7 @@ export function Login() {
                 placeholder="yourshop"
                 required
               />
-              <span className="pr-3 text-sm text-slate-400">.ciron</span>
+              <span className="pr-3 text-sm text-slate-500">.ciron.co.ke</span>
             </div>
           </Field>
         )}
@@ -123,7 +122,7 @@ export function Register() {
           <div className="flex items-center rounded-lg border border-slate-300">
             <input className="w-full rounded-l-lg px-3 py-2 text-sm outline-none" value={form.subdomain}
               onChange={(e) => setForm({ ...form, subdomain: e.target.value.toLowerCase(), _edited: true })} required />
-            <span className="pr-3 text-sm text-slate-400">.ciron</span>
+            <span className="pr-3 text-sm text-slate-500">.ciron.co.ke</span>
           </div>
         </Field>
         <Field label="Business type">
